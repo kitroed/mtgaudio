@@ -11,8 +11,10 @@ hear the rules on their own or the flavor on its own.
 - **A printing's own wording**, for an older wording or another language, can
   be recorded separately and plays instead of the shared reading for that
   printing.
-- **Flavor text** differs between printings, so it's recorded per printing and
-  keyed by the Scryfall ID (one printing in one language).
+- **Flavor text** isn't part of Oracle and can differ between printings, but
+  reprints often reuse it. A flavor reading is shared by every printing of the
+  card whose flavor text is the same, matched by the text itself. A printing
+  can also have its own flavor reading.
 
 Recordings are released under **CC BY-NC 4.0** by default. See
 [Licensing](#licensing).
@@ -69,6 +71,17 @@ docker exec mtg_audio flask --app app transcode
 
 It's safe to run again: readings that are already MP3 are skipped.
 
+To move flavor readings made before flavor readings were shared, run:
+
+```sh
+docker exec mtg_audio flask --app app share-flavor --dry-run   # show what would move
+docker exec mtg_audio flask --app app share-flavor
+```
+
+A reading moves only if it was recorded from the printing's current flavor
+text and nothing is in the shared slot yet. The rest stay as printing-only
+readings.
+
 ## Recording
 
 1. Find a printing by pasting any of these into the search box:
@@ -90,7 +103,10 @@ It's safe to run again: readings that are already MP3 are skipped.
      different. Since Oracle's 2024 update, Oracle text says "this creature"
      where most older cards print the card's name. If neither has it, click **+ Add a reading of this printing's own
      wording**, edit the script to match the physical card, and record.
-   - **Flavor text:** always this printing only.
+   - **Shared flavor text:** plays for every printing of the card with the
+     same flavor text, including reprints released later. The caption says how
+     many printings share it. **+ Add a reading of the flavor text for this
+     printing only** records one that plays for this printing alone.
 
    When this printing's wording differs from Oracle, or it isn't in English,
    the shared block says so and asks you to confirm before recording into it,
@@ -103,18 +119,22 @@ It's safe to run again: readings that are already MP3 are skipped.
 
 Double-faced, split, adventure and similar cards get a block for each face.
 
-Each reading saves the exact text that was read. If the Oracle wording or the
-flavor text later changes, for example after an erratum, the page warns you
-and shows the old wording so you can re-record. Printing-specific readings
-aren't checked this way, because a printed card's wording never changes.
+Each reading saves the exact text that was read. If the Oracle wording later
+changes, for example after an erratum, the page warns you and shows the old
+wording so you can re-record. Printing-specific card-text readings aren't
+checked this way, because a printed card's wording never changes. Shared flavor
+readings don't need the check, because they're found by their text. If
+Scryfall corrects a flavor text, the printing just shows as needing a new
+reading, and the old one stays in the card's folder.
 
 Set **Reader credit** and **License** once; the browser remembers them. They're
 stored with every reading you make, because CC BY attribution needs the
 reader's name.
 
 The **Printings** row shows every printing of the card with how many of its
-readings are covered, such as `🎧 1/2` or `✓ 2/2`. An English printing's card
-text counts as covered by the shared reading. Other languages need a reading in
+readings are covered, such as `🎧 1/2` or `✓ 2/2`. Flavor text counts as
+covered by a shared reading of the same text. An English printing's card text
+counts as covered by the shared reading. Other languages need a reading in
 their own language to count as covered. The **Library** lists everything you've
 recorded. Pages are deep-linkable as `http://127.0.0.1:5050/#<scryfall-id>`.
 
@@ -126,11 +146,13 @@ data/oracle/a/b/<oracle_id>/           shared by every printing
     0-text.source.webm                 the original recording, before MP3 conversion
     0-text.json                        {"text", "reader", "license", "recorded_at"}
     1-text.mp3                         second face (multi-face cards)
+    flavor-3f9a1c2b7d04.mp3            a flavor text, shared by every printing that has it
+    flavor-3f9a1c2b7d04.json
 
 data/printings/c/d/<scryfall_id>/      one printing
     0-text.mp3                         optional: this printing's own wording
     0-text.json
-    0-flavor.mp3                       this printing's flavor text
+    0-flavor.mp3                       optional: this printing's own flavor reading
     0-flavor.source.m4a
     0-flavor.json
     notes.md                           optional notes (pronunciations, retakes, …)
@@ -142,11 +164,20 @@ the app never serves them. An upload that's already MP3 is stored as is, with
 no source file.
 
 Folders are sharded by the first two characters of the ID, the way Scryfall's
-image CDN does it. A reading key is `<face>-<slot>`: `face` is the index into
-Scryfall's `card_faces` (always `0` for single-faced cards), and `slot` is
-`text` or `flavor`. Oracle folders only hold `text`. Reversible cards are the
-exception: each face has its own `oracle_id`, so each face's shared reading is
-`0-text` under that face's `oracle_id`.
+image CDN does it. A printing's reading key is `<face>-<slot>`: `face` is the
+index into Scryfall's `card_faces` (always `0` for single-faced cards), and
+`slot` is `text` or `flavor`. Reversible cards are the exception: each face has
+its own `oracle_id`, so each face's shared reading is `0-text` under that
+face's `oracle_id`.
+
+A shared flavor reading's key is `flavor-` plus the first 12 hex characters
+of the SHA-256 of its normalized flavor text. Normalizing turns runs of
+whitespace and line breaks into a single space, turns curly quotes and long
+dashes into plain ones, and trims the ends. Any printing can work out the key
+from its own flavor text, so reprints match with no lookup table. The server
+rejects an upload whose text doesn't hash to its key. The key sits in the
+`oracle_id` folder of the face it belongs to, so the same quote on two
+different cards stays separate.
 
 Every name is URL- and filesystem-safe. Back up `data/` and you have everything.
 
@@ -156,7 +187,8 @@ For face `i` of a printing:
 
 - **Card text:** `printings/<scryfall_id>/<i>-text` if it exists, otherwise
   `oracle/<oracle_id>/<i>-text`.
-- **Flavor text:** `printings/<scryfall_id>/<i>-flavor`.
+- **Flavor text:** `printings/<scryfall_id>/<i>-flavor` if it exists,
+  otherwise `oracle/<oracle_id>/flavor-<hash of face i's flavor text>`.
 
 The server applies this rule for you:
 
@@ -166,8 +198,8 @@ The server applies this rule for you:
 ```
 
 Each URL redirects (302) to the actual audio file, or returns 404 if nothing
-is recorded yet. To find a printing's `oracle_id`, the server asks Scryfall
-once per printing and remembers the answer. It's the link the page's
+is recorded yet. To find a printing's `oracle_id` and flavor text, the server
+asks Scryfall once per printing and remembers the answer until it restarts. It's the link the page's
 **🔗 Link** buttons use.
 
 ## Linking and embedding
@@ -191,6 +223,8 @@ Every audio URL is public, and you can link to it or embed it directly:
 ## API
 
 `<scope>` is `printing` (with a Scryfall ID) or `oracle` (with an `oracle_id`).
+`<key>` is `0-text` or `0-flavor` for a printing, and `0-text` or
+`flavor-<hash>` for an Oracle card.
 
 | Method | Path | |
 |---|---|---|
@@ -199,8 +233,8 @@ Every audio URL is public, and you can link to it or embed it directly:
 | GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
 | GET | `/api/<scope>/<id>/audio/<key>` | the audio file; supports Range requests, so players can seek |
 | GET | `/api/printing/<id>/printed?set=<code>` | an English printing's printed wording from MTGJSON: `{"faces": [{"text", "type"}, …]}` |
-| GET | `/api/printing/<id>/play/<key>` | 302 to the audio this printing plays: its own reading, else the shared Oracle one (card text only) |
-| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; replaces any existing reading |
+| GET | `/api/printing/<id>/play/<key>` | 302 to the audio this printing plays: its own reading, else the shared one |
+| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; replaces any existing reading. For `flavor-<hash>`, `text` must hash to the key |
 | DELETE | `/api/<scope>/<id>/audio/<key>` | removes the reading and its metadata |
 | GET / PUT | `/api/<scope>/<id>/notes` | raw Markdown; PUT with a blank body deletes the notes |
 

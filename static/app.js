@@ -19,6 +19,8 @@ let writeToken = localStorage.getItem("writeToken");
 const cardCache = new Map();     // scryfall id -> card
 const oracleCache = new Map();   // oracle id -> a card with that Oracle identity
 const drafts = new Map();        // edited scripts for printing-specific readings
+const flavorKeys = new Map();    // flavor text -> "flavor-<hash>", the shared reading's key
+let flavorCounts = new Map();    // flavor key -> how many of the card's printings have that text
 const printedCache = new Map();  // English card id -> printed wording per face (MTGJSON), or null
 const openOverrides = new Set(); // "<card id>:<face>" where the user asked to add one
 
@@ -77,6 +79,38 @@ function flavorScript(face, card, i) {
   return face.flavor_text ?? (i === 0 ? card.flavor_text : null) ?? "";
 }
 
+// Shared flavor readings are keyed by a hash of the text, so every printing with
+// the same flavor text finds the same reading. Mirrors flavor_key() in app.py
+// (same normalization, same hash); change both together.
+async function flavorKey(text) {
+  if (!flavorKeys.has(text)) {
+    const norm = text.normalize("NFC")
+      .replace(/[\u2014\u2013]/g, "-")
+      .replace(/[\u201c\u201d]/g, '"')
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[ \t\r\n\u00a0]+/g, " ")
+      .replace(/^ | $/g, "");
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(norm));
+    const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    flavorKeys.set(text, `flavor-${hex.slice(0, 12)}`);
+  }
+  return flavorKeys.get(text);
+}
+
+// Hashing is async, so the keys are worked out before rendering, which is sync.
+function prepareFlavorKeys(cards) {
+  return Promise.all(cards.flatMap((card) =>
+    faces(card).map((face, i) => flavorScript(face, card, i)).filter(Boolean).map(flavorKey)));
+}
+
+// Where face i's shared flavor reading lives: the card's Oracle folder, under the
+// hash of its flavor text. Call prepareFlavorKeys first.
+function flavorRef(card, face, i) {
+  const text = flavorScript(face, card, i);
+  const o = oracleRef(card, face, i);
+  return text && o && flavorKeys.has(text) ? { oid: o.oid, key: flavorKeys.get(text) } : null;
+}
+
 // Where face i's shared reading lives. Usually (card.oracle_id, "<i>-text"); but on
 // reversible cards each face is its own Oracle card, with its own oracle_id.
 function oracleRef(card, face, i) {
@@ -101,8 +135,9 @@ function coverage(card, st) {
     need++;
     if (ps[`${i}-text`] || (card.lang === "en" && o && st.oracle[o.oid]?.readings[o.key])) have++;
     if (flavorScript(face, card, i)) {
+      const f = flavorRef(card, face, i);
       need++;
-      if (ps[`${i}-flavor`]) have++;
+      if (ps[`${i}-flavor`] || (f && st.oracle[f.oid]?.readings[f.key])) have++;
     }
   });
   return { need, have };
@@ -278,6 +313,7 @@ async function show(card) {
   current = remember(card);
   printingStatus = null;
   printCount = null;
+  flavorCounts = new Map();
 
   $("card").hidden = false;
   $("img").src = cardImage(card);
@@ -311,7 +347,7 @@ async function loadPrinted(card) {
 
 async function refreshStatus() {
   const card = current;
-  const st = await lookup([card.id], oracleIds(card));
+  const [st] = await Promise.all([lookup([card.id], oracleIds(card)), prepareFlavorKeys([card])]);
   if (current?.id !== card.id) return;
   printingStatus = st.printings[card.id];
   oracleStatus = st.oracle;
@@ -408,20 +444,50 @@ function playLink(card, key) {
 }
 
 function renderFlavor(card, face, i) {
-  const key = `${i}-flavor`;
+  const ownKey = `${i}-flavor`;
   const text = flavorScript(face, card, i);
-  const reading = printingStatus.readings[key];
-  if (!text && !reading) return null;
+  const own = printingStatus.readings[ownKey];
+  if (!text && !own) return null;
+  const fref = flavorRef(card, face, i);
+  const shared = fref && oracleStatus[fref.oid]?.readings[fref.key];
+  const showOwn = own || !fref || (canEdit() && openOverrides.has(`${card.id}:${i}:flavor`));
+  const count = fref && flavorCounts.get(fref.key);
+  const covered = own || shared;
+
   return el("div", { class: "block" },
     el("div", { class: "block-head" },
       el("h4", {}, "Flavor text"),
-      reading ? playLink(card, key) : null,
-      el("span", { class: reading ? "pill on" : "pill" }, reading ? "Covered" : "Needs a reading"),
+      covered ? playLink(card, ownKey) : null,
+      el("span", { class: covered ? "pill on" : "pill" }, covered ? "Covered" : "Needs a reading"),
     ),
-    renderSlot({
-      scope: "printing", id: card.id, key, label: "This printing's flavor text", sub: "",
-      text, reading, checkStale: true, flavor: true,
-    }),
+    own && shared ? el("p", { class: "caption muted" }, "This printing plays its own reading.") : null,
+    fref ? renderSlot({
+      scope: "oracle",
+      id: fref.oid,
+      key: fref.key,
+      label: "Shared flavor text",
+      sub: count > 1
+        ? `The same text is on ${count} printings · plays for all of them unless a printing has its own reading`
+        : "Plays for every printing with this exact flavor text, including future reprints",
+      text,
+      reading: shared,
+      flavor: true,
+    }) : null,
+    showOwn ? renderSlot({
+      scope: "printing",
+      id: card.id,
+      key: ownKey,
+      label: "This printing only",
+      sub: `${card.set_name} #${card.collector_number} · plays instead of the shared reading`,
+      text: own?.text ?? text,
+      reading: own,
+      checkStale: true,
+      flavor: true,
+    }) : el("button", {
+      type: "button",
+      class: "link edit-only",
+      onclick: () => { openOverrides.add(`${card.id}:${i}:flavor`); renderFaces(); },
+    }, "+ Add a reading of the flavor text for this printing only"),
   );
 }
 
@@ -488,10 +554,16 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
 
 // --- recording and uploading -------------------------------------------------------------
 
+function sharedBy(slot) {
+  return slot.key.startsWith("flavor-")
+    ? "every printing with this flavor text"
+    : "every printing of this card";
+}
+
 function confirmReplace(slot) {
   if (slot.caution && !confirm(slot.caution)) return false;
   if (!slot.exists) return true;
-  const shared = slot.scope === "oracle" ? " It's shared by every printing of this card." : "";
+  const shared = slot.scope === "oracle" ? ` It's shared by ${sharedBy(slot)}.` : "";
   return confirm(`Replace the existing reading (${slot.label.toLowerCase()})?${shared}`);
 }
 
@@ -567,7 +639,7 @@ function setRecordButton(slotId, on) {
 }
 
 async function deleteReading(slot) {
-  const shared = slot.scope === "oracle" ? " Every printing of this card uses it." : "";
+  const shared = slot.scope === "oracle" ? ` It's shared by ${sharedBy(slot)}.` : "";
   if (!confirm(`Delete this reading (${slot.label.toLowerCase()})?${shared}`)) return;
   await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}`, { method: "DELETE" });
   say("Reading deleted.");
@@ -628,6 +700,13 @@ async function loadPrints(card) {
   // Non-English printings aren't in Scryfall's (English) prints list; show this one first.
   const prints = res.data.some((p) => p.id === card.id) ? res.data : [card, ...res.data];
   printCount = Math.max(res.total_cards ?? 0, prints.length);
+  await prepareFlavorKeys(prints);
+  if (current?.id !== card.id) return;
+  flavorCounts = new Map();
+  for (const p of prints) {
+    const keys = new Set(faces(p).map((f, i) => flavorRef(p, f, i)?.key).filter(Boolean));
+    keys.forEach((k) => flavorCounts.set(k, (flavorCounts.get(k) ?? 0) + 1));
+  }
   if (printingStatus) renderFaces();
   const st = await lookup(prints.map((p) => p.id), [...new Set(prints.flatMap(oracleIds))]);
   if (current?.id !== card.id) return;
@@ -685,9 +764,9 @@ async function loadLibrary() {
   ul.replaceChildren(...items.map((item) => {
     const oracle = item.scope === "oracle";
     const c = (oracle ? oracleCache : cardCache).get(item.id);
-    const keys = Object.keys(item.readings).join(", ");
+    const keys = [...new Set(Object.keys(item.readings).map((k) => (k.startsWith("flavor-") ? "flavor" : k)))].join(", ");
     const where = oracle
-      ? "Shared card text"
+      ? "Shared readings"
       : c && `${c.set.toUpperCase()} #${c.collector_number} · ${c.lang}`;
     return el("li", {},
       el("button", {

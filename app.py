@@ -5,21 +5,24 @@ Two scopes, each sharded like Scryfall's image CDN:
     data/oracle/a/b/<oracle_id>/      shared by every printing of a card
         0-text.mp3                    card text in current Oracle wording
         0-text.json                   what was read, who read it, license, when
-        1-text.ogg                    second face, for multi-face cards
+        1-text.mp3                    second face, for multi-face cards
+        flavor-3f9a1c2b7d04.mp3       a flavor text, shared by every printing
+        flavor-3f9a1c2b7d04.json      that has it (key = hash of the text)
 
     data/printings/c/d/<scryfall_id>/ one printing (set + number + language)
-        0-text.m4a                    optional: this printing's own wording;
+        0-text.mp3                    optional: this printing's own wording;
         0-text.json                   overrides the shared Oracle reading
-        0-flavor.webm                 this printing's flavor text
-        0-flavor.json
+        0-flavor.mp3                  optional: this printing's own flavor
+        0-flavor.json                 reading; overrides the shared one
         notes.md                      optional free-form notes
 
-A reading key is "<face>-<slot>": face is the index into Scryfall's card_faces
-(0 for single-faced cards). Oracle scope only has "text" slots.
+A printing's reading key is "<face>-<slot>": face is the index into Scryfall's
+card_faces (0 for single-faced cards), slot is "text" or "flavor". Oracle scope
+has "<face>-text" and "flavor-<hash>" (see flavor_key).
 
 Resolving what to play for a printing, per face i:
     card text = printing "<i>-text" if present, else oracle "<i>-text"
-    flavor    = printing "<i>-flavor"
+    flavor    = printing "<i>-flavor" if present, else oracle "flavor-<hash of its flavor text>"
 """
 
 import hashlib
@@ -31,12 +34,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
+import click
 from flask import Flask, Response, abort, redirect, request, send_from_directory, url_for
 from werkzeug.exceptions import HTTPException
 
@@ -54,7 +59,7 @@ SCOPE_DIRS = {"printing": "printings", "oracle": "oracle"}
 SCOPE = "<any(printing, oracle):scope>"
 KEY_RES = {
     "printing": re.compile(r"[0-9]-(?:text|flavor)"),
-    "oracle": re.compile(r"[0-9]-text"),
+    "oracle": re.compile(r"[0-9]-text|flavor-[0-9a-f]{12}"),
 }
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 AUDIO_TYPES = {
@@ -103,9 +108,22 @@ def valid_id(sid: str) -> str:
 
 def valid_key(scope: str, key: str) -> str:
     if not KEY_RES[scope].fullmatch(key):
-        hint = '"0-text"' if scope == "oracle" else '"0-text" or "1-flavor"'
+        hint = '"0-text" or "flavor-<12 hex>"' if scope == "oracle" else '"0-text" or "1-flavor"'
         abort(400, description=f"{scope} reading must look like {hint}")
     return key
+
+
+# Flavor text isn't part of Oracle, but reprints often reuse it. A shared flavor
+# reading is keyed by a hash of the text, so every printing with the same flavor
+# finds it. Normalizing first means line breaks, spacing and quote/dash styles
+# don't matter. Mirrors flavorKey() in static/app.js; change both together.
+FLAVOR_SPACE_RE = re.compile(r"[ \t\r\n\u00a0]+")
+FLAVOR_CHARS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'"})
+
+
+def flavor_key(text: str) -> str:
+    norm = FLAVOR_SPACE_RE.sub(" ", unicodedata.normalize("NFC", text).translate(FLAVOR_CHARS)).strip(" ")
+    return "flavor-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
 
 
 def scope_dir(scope: str, sid: str) -> Path:
@@ -354,6 +372,9 @@ def put_audio(scope, sid, key):
         "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
+    if key.startswith("flavor-") and flavor_key(meta["text"]) != key:
+        abort(400, description="the text doesn't match this flavor reading's key")
+
     folder = scope_dir(scope, sid)
     try:
         store_audio(folder, key, data, ext)
@@ -380,53 +401,64 @@ def fetch_card(sid: str) -> dict:
     return fetch_json(f"{SCRYFALL_API}/cards/{sid}", timeout=10)
 
 
-@lru_cache(maxsize=4096)
-def oracle_refs(sid: str) -> tuple[tuple[str, str] | None, ...]:
-    """For each face of a printing, where its shared card-text reading lives.
+def shared_refs(card: dict) -> list[dict[str, tuple[str, str]]]:
+    """For each face of a printing, where its shared readings live.
 
-    Usually (card oracle_id, "<face>-text"); on reversible cards each face is its
-    own Oracle card, so it's (face oracle_id, "0-text"). Mirrors oracleRef() in
-    static/app.js. A printing's Oracle identity never changes, so this is cached
-    for the life of the process (failures raise, so they aren't cached).
+    {"text": (oracle_id, key), "flavor": (oracle_id, "flavor-<hash>")}, either
+    missing when there's none. Card text is usually (card oracle_id, "<face>-text");
+    on reversible cards each face is its own Oracle card, so it's (face oracle_id,
+    "0-text"). Mirrors oracleRef() and flavorScript() in static/app.js.
     """
-    card = fetch_card(sid)
     card_oid = card.get("oracle_id")
     refs = []
     for i, face in enumerate(card.get("card_faces") or [card]):
         face_oid = face.get("oracle_id") if face is not card else None
         if face_oid and face_oid != card_oid:
-            ref = (face_oid, "0-text")
-        elif card_oid:
-            ref = (card_oid, f"{i}-text")
+            oid, text_key = face_oid, "0-text"
         else:
-            ref = None
-        refs.append(ref if ref and UUID_RE.fullmatch(ref[0]) else None)
-    return tuple(refs)
+            oid, text_key = card_oid, f"{i}-text"
+        ref = {}
+        if oid and UUID_RE.fullmatch(oid):
+            ref["text"] = (oid, text_key)
+            flavor = face.get("flavor_text") or (card.get("flavor_text") if i == 0 else None)
+            if flavor:
+                ref["flavor"] = (oid, flavor_key(flavor))
+        refs.append(ref)
+    return refs
+
+
+@lru_cache(maxsize=4096)
+def printing_refs(sid: str) -> tuple[dict[str, tuple[str, str]], ...]:
+    """shared_refs() for a printing, from Scryfall.
+
+    Cached for the life of the process (a redeploy clears it); failures raise, so
+    they aren't cached.
+    """
+    return tuple(shared_refs(fetch_card(sid)))
 
 
 @app.get("/api/printing/<sid>/play/<key>")
 def play(sid, key):
     """Redirect to the audio a printing actually plays, for linking and embedding.
 
-    Card text: the printing's own reading if it has one, otherwise the shared
-    Oracle reading. Flavor text: the printing's own reading.
+    The printing's own reading if it has one, otherwise the shared one: the
+    Oracle reading for card text, the reading of the same flavor text for flavor.
     """
     sid, key = valid_id(sid), valid_key("printing", key)
     if audio_files(scope_dir("printing", sid), key):
         return redirect(url_for("get_audio", scope="printing", sid=sid, key=key))
-    if key.endswith("-text"):
-        try:
-            refs = oracle_refs(sid)
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                abort(404, description="Scryfall doesn't know that printing")
-            abort(502, description=f"Scryfall lookup failed (HTTP {e.code})")
-        except (urllib.error.URLError, TimeoutError, ValueError):
-            abort(502, description="Scryfall lookup failed")
-        face = int(key.split("-")[0])
-        ref = refs[face] if face < len(refs) else None
-        if ref and audio_files(scope_dir("oracle", ref[0]), ref[1]):
-            return redirect(url_for("get_audio", scope="oracle", sid=ref[0], key=ref[1]))
+    try:
+        refs = printing_refs(sid)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            abort(404, description="Scryfall doesn't know that printing")
+        abort(502, description=f"Scryfall lookup failed (HTTP {e.code})")
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        abort(502, description="Scryfall lookup failed")
+    face, slot = key.split("-")
+    ref = refs[int(face)].get(slot) if int(face) < len(refs) else None
+    if ref and audio_files(scope_dir("oracle", ref[0]), ref[1]):
+        return redirect(url_for("get_audio", scope="oracle", sid=ref[0], key=ref[1]))
     abort(404, description="no reading recorded")
 
 
@@ -522,6 +554,51 @@ def transcode_existing():
                     failed += 1
                     print(f"FAILED    {scope}/{folder.name}/{audio.name}")
     print(f"{done} converted, {failed} failed")
+
+
+@app.cli.command("share-flavor")
+@click.option("--dry-run", is_flag=True, help="Only say what would move.")
+def share_flavor(dry_run):
+    """Move printings' flavor readings to the shared slot for their flavor text.
+
+    For readings made before flavor readings were shared. A reading moves only if
+    it was recorded from the printing's current flavor text and nothing is in the
+    shared slot yet; the rest stay as printing-specific readings.
+    Run in the container: docker exec mtg_audio flask --app app share-flavor
+    """
+    for folder in sorted((DATA / "printings").glob("*/*/*")):
+        sid = folder.name
+        keys = sorted(p.stem for p in folder.iterdir()
+                      if p.suffix in AUDIO_TYPES and re.fullmatch(r"[0-9]-flavor", p.stem))
+        if not keys:
+            continue
+        try:
+            refs = printing_refs(sid)
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            print(f"SKIPPED   {sid}: Scryfall lookup failed ({e})")
+            continue
+        for key in keys:
+            face = int(key[0])
+            ref = refs[face].get("flavor") if face < len(refs) else None
+            meta = read_meta(folder / f"{key}.json")
+            where = f"printing {sid} {key}"
+            if not ref:
+                print(f"kept      {where}: Scryfall has no flavor text there")
+            elif flavor_key(meta.get("text") or "") != ref[1]:
+                print(f"kept      {where}: recorded from different text than the current flavor text")
+            elif audio_files(scope_dir("oracle", ref[0]), ref[1]):
+                print(f"kept      {where}: oracle {ref[0]} already has {ref[1]}")
+            else:
+                print(f"{'would move' if dry_run else 'moved    '} {where} -> oracle {ref[0]} {ref[1]}")
+                if dry_run:
+                    continue
+                dest = scope_dir("oracle", ref[0])
+                dest.mkdir(parents=True, exist_ok=True)
+                for path in audio_files(folder, key) + source_files(folder, key) + [folder / f"{key}.json"]:
+                    if path.is_file():
+                        os.replace(path, dest / (ref[1] + path.name[len(key):]))
+        if not dry_run:
+            prune(folder)
 
 
 # --- notes -------------------------------------------------------------------
