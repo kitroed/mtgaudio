@@ -29,10 +29,13 @@ import os
 import re
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
-from flask import Flask, Response, abort, jsonify, request, send_from_directory
+from flask import Flask, Response, abort, jsonify, redirect, request, send_from_directory, url_for
 from werkzeug.exceptions import HTTPException
 
 ROOT = Path(__file__).resolve().parent
@@ -314,6 +317,67 @@ def put_audio(scope, sid, key):
         if old.suffix != ext:
             old.unlink(missing_ok=True)
     return jsonify(status(scope, sid))
+
+
+SCRYFALL_API = "https://api.scryfall.com"
+SCRYFALL_HEADERS = {"User-Agent": "mtg_audio/1.0", "Accept": "application/json"}
+
+
+def fetch_card(sid: str) -> dict:
+    """One printing's data from Scryfall."""
+    req = urllib.request.Request(f"{SCRYFALL_API}/cards/{sid}", headers=SCRYFALL_HEADERS)
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.load(resp)
+
+
+@lru_cache(maxsize=4096)
+def oracle_refs(sid: str) -> tuple[tuple[str, str] | None, ...]:
+    """For each face of a printing, where its shared card-text reading lives.
+
+    Usually (card oracle_id, "<face>-text"); on reversible cards each face is its
+    own Oracle card, so it's (face oracle_id, "0-text"). Mirrors oracleRef() in
+    static/app.js. A printing's Oracle identity never changes, so this is cached
+    for the life of the process (failures raise, so they aren't cached).
+    """
+    card = fetch_card(sid)
+    card_oid = card.get("oracle_id")
+    refs = []
+    for i, face in enumerate(card.get("card_faces") or [card]):
+        face_oid = face.get("oracle_id") if face is not card else None
+        if face_oid and face_oid != card_oid:
+            ref = (face_oid, "0-text")
+        elif card_oid:
+            ref = (card_oid, f"{i}-text")
+        else:
+            ref = None
+        refs.append(ref if ref and UUID_RE.fullmatch(ref[0]) else None)
+    return tuple(refs)
+
+
+@app.get("/api/printing/<sid>/play/<key>")
+def play(sid, key):
+    """Redirect to the audio a printing actually plays, for linking and embedding.
+
+    Card text: the printing's own reading if it has one, otherwise the shared
+    Oracle reading. Flavor text: the printing's own reading.
+    """
+    sid, key = valid_id(sid), valid_key("printing", key)
+    if audio_files(scope_dir("printing", sid), key):
+        return redirect(url_for("get_audio", scope="printing", sid=sid, key=key))
+    if key.endswith("-text"):
+        try:
+            refs = oracle_refs(sid)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                abort(404, description="Scryfall doesn't know that printing")
+            abort(502, description=f"Scryfall lookup failed (HTTP {e.code})")
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            abort(502, description="Scryfall lookup failed")
+        face = int(key.split("-")[0])
+        ref = refs[face] if face < len(refs) else None
+        if ref and audio_files(scope_dir("oracle", ref[0]), ref[1]):
+            return redirect(url_for("get_audio", scope="oracle", sid=ref[0], key=ref[1]))
+    abort(404, description="no reading recorded")
 
 
 @app.delete(f"/api/{SCOPE}/<sid>/audio/<key>")

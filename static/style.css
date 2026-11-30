@@ -103,6 +103,9 @@ a { color: var(--accent); }
 .block { margin-bottom: 18px; }
 .block-head, .slot-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .block-head { margin-bottom: 4px; }
+.block-head h4 { flex: 1; }
+.play-link { font-size: 13px; text-decoration: none; }
+.play-link:hover { text-decoration: underline; }
 .block > .caption { margin: 0 0 8px; }
 h5 { font-size: 14px; margin: 0; }
 .slot {

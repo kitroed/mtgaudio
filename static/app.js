@@ -298,6 +298,7 @@ function renderCardText(card, face, i) {
   return el("div", { class: "block" },
     el("div", { class: "block-head" },
       el("h4", {}, "Card text"),
+      own || shared ? playLink(card, ownKey) : null,
       el("span", { class: own || (shared && card.lang === "en") ? "pill on" : "pill" },
         own || (shared && card.lang === "en") ? "Covered" : "Needs a reading"),
     ),
@@ -331,6 +332,18 @@ function renderCardText(card, face, i) {
   );
 }
 
+// Stable link to whatever this printing plays for a slot (the server picks the
+// printing's own reading or the shared one), for sharing and embedding.
+function playLink(card, key) {
+  return el("a", {
+    class: "play-link",
+    href: `/api/printing/${card.id}/play/${key}`,
+    target: "_blank",
+    rel: "noopener",
+    title: "Direct link to this printing's audio, for sharing or embedding",
+  }, "🔗 Link");
+}
+
 function renderFlavor(card, face, i) {
   const key = `${i}-flavor`;
   const text = flavorScript(face, card, i);
@@ -339,6 +352,7 @@ function renderFlavor(card, face, i) {
   return el("div", { class: "block" },
     el("div", { class: "block-head" },
       el("h4", {}, "Flavor text"),
+      reading ? playLink(card, key) : null,
       el("span", { class: reading ? "pill on" : "pill" }, reading ? "Covered" : "Needs a reading"),
     ),
     renderSlot({

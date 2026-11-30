@@ -131,6 +131,36 @@ For face `i` of a printing:
   `oracle/<oracle_id>/<i>-text`.
 - **Flavor text:** `printings/<scryfall_id>/<i>-flavor`.
 
+The server applies this rule for you:
+
+```
+/api/printing/<scryfall_id>/play/0-text      card text this printing plays
+/api/printing/<scryfall_id>/play/0-flavor    its flavor text
+```
+
+Each URL redirects (302) to the actual audio file, or returns 404 if nothing
+is recorded yet. To find a printing's `oracle_id`, the server asks Scryfall
+once per printing and remembers the answer. It's the link the page's
+**🔗 Link** buttons use.
+
+## Linking and embedding
+
+Every audio URL is public, and you can link to it or embed it directly:
+
+```html
+<audio controls preload="none"
+       src="https://mtgaudio.example/api/printing/<scryfall_id>/play/0-text"></audio>
+```
+
+- **`/play/` URLs** follow the rule above, so they keep working if a
+  printing-specific reading is added later. Direct file URLs
+  (`/api/<scope>/<id>/audio/<key>`) always point at that exact reading.
+- **Same URL after re-recording:** a new take is served at the same URL, so
+  links never need updating.
+- **Seeking works:** responses support Range requests.
+- **Credit the reader:** CC BY requires it. The reader name and license for
+  each reading are in the JSON at `/api/<scope>/<id>`.
+
 ## API
 
 `<scope>` is `printing` (with a Scryfall ID) or `oracle` (with an `oracle_id`).
@@ -141,6 +171,7 @@ For face `i` of a printing:
 | POST | `/api/lookup` | body `{"ids": [...], "oracle_ids": [...]}` → `{"printings": {id: status}, "oracle": {oracle_id: status}}` |
 | GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
 | GET | `/api/<scope>/<id>/audio/<key>` | the audio file; supports Range requests, so players can seek |
+| GET | `/api/printing/<id>/play/<key>` | 302 to the audio this printing plays: its own reading, else the shared Oracle one (card text only) |
 | PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; replaces any existing reading |
 | DELETE | `/api/<scope>/<id>/audio/<key>` | removes the reading and its metadata |
 | GET / PUT | `/api/<scope>/<id>/notes` | raw Markdown; PUT with a blank body deletes the notes |
