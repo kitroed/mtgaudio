@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
-from flask import Flask, Response, abort, jsonify, redirect, request, send_from_directory, url_for
+from flask import Flask, Response, abort, redirect, request, send_from_directory, url_for
 from werkzeug.exceptions import HTTPException
 
 ROOT = Path(__file__).resolve().parent
@@ -241,7 +241,7 @@ def index():
 
 @app.get("/api/config")
 def config():
-    return jsonify(default_license=DEFAULT_LICENSE, password_required=bool(WRITE_TOKEN))
+    return {"default_license": DEFAULT_LICENSE, "password_required": bool(WRITE_TOKEN)}
 
 
 # --- auth --------------------------------------------------------------------
@@ -268,14 +268,14 @@ def require_password():
 def check_auth():
     if not authorized():
         abort(401, description="wrong password")
-    return jsonify(ok=True)
+    return {"ok": True}
 
 
 # --- status ------------------------------------------------------------------
 
 @app.get(f"/api/{SCOPE}/<sid>")
 def get_status(scope, sid):
-    return jsonify(status(scope, valid_id(sid)))
+    return status(scope, valid_id(sid))
 
 
 @app.post("/api/lookup")
@@ -290,10 +290,10 @@ def lookup():
     ids, oracle_ids = id_list(body, "ids"), id_list(body, "oracle_ids")
     if len(ids) + len(oracle_ids) > MAX_LOOKUP_IDS:
         abort(400, description=f"at most {MAX_LOOKUP_IDS} ids per lookup")
-    return jsonify(
-        printings={sid: status("printing", sid) for sid in ids},
-        oracle={oid: status("oracle", oid) for oid in oracle_ids},
-    )
+    return {
+        "printings": {sid: status("printing", sid) for sid in ids},
+        "oracle": {oid: status("oracle", oid) for oid in oracle_ids},
+    }
 
 
 @app.get("/api/library")
@@ -311,7 +311,7 @@ def library():
             s["updated"] = max(p.stat().st_mtime for p in files)
             items.append(s)
     items.sort(key=lambda i: i["updated"], reverse=True)
-    return jsonify(items)
+    return items
 
 
 # --- readings ----------------------------------------------------------------
@@ -363,7 +363,7 @@ def put_audio(scope, sid, key):
         prune(folder)
         abort(400, description="couldn't read that audio file")
     atomic_write(folder / f"{key}.json", json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
-    return jsonify(status(scope, sid))
+    return status(scope, sid)
 
 
 SCRYFALL_API = "https://api.scryfall.com"
@@ -497,7 +497,7 @@ def delete_audio(scope, sid, key):
         path.unlink(missing_ok=True)
     (folder / f"{key}.json").unlink(missing_ok=True)
     prune(folder)
-    return jsonify(status(scope, sid))
+    return status(scope, sid)
 
 
 @app.cli.command("transcode")
@@ -553,7 +553,7 @@ def put_notes(scope, sid):
     else:
         (folder / "notes.md").unlink(missing_ok=True)
         prune(folder)
-    return jsonify(status(scope, sid))
+    return status(scope, sid)
 
 
 # --- plumbing ----------------------------------------------------------------
@@ -561,7 +561,7 @@ def put_notes(scope, sid):
 @app.errorhandler(HTTPException)
 def json_error(e: HTTPException):
     if request.path.startswith("/api/"):
-        return jsonify(error=e.description), e.code
+        return {"error": e.description}, e.code
     return e
 
 
