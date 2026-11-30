@@ -101,8 +101,11 @@ readings.
    joke sets) that still needs readings. To narrow it down, type a Scryfall
    search with a filter first, such as `t:creature set:dom` or `cmc<3`.
 2. Each face of the card has a **Card text** block and, if the printing has
-   flavor text, a **Flavor text** block. The Card text block has a slot for
-   each piece the face has:
+   flavor text, a **Flavor text** block. The Card text block starts with a
+   **Whole card** player, which plays the same audio as the face's
+   `/play/<face>-text` link (see
+   [Which reading plays](#which-reading-plays-for-a-printing)). Below it is a
+   slot for each piece the face has:
    - **Name:** shared by every printing in English. Other languages record
      the printed name for that printing.
    - **Mana cost, Type line, Power/toughness, Loyalty, Defense:** shared by

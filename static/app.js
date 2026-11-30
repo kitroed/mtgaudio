@@ -497,9 +497,34 @@ function renderCardText(card, face, i) {
       el("span", { class: fr.covered ? "pill on" : "pill" }, fr.covered ? "Covered" : "Needs readings"),
     ),
     el("p", { class: "caption muted" }, plays),
+    fr.plays ? wholeCardPlayer(card, face, i, fr) : null,
     ...Object.keys(texts).map((piece) => renderPiece(card, face, i, piece, texts[piece])),
     ...wholeSlots,
   );
+}
+
+// Plays what the whole-card link plays: the pieces joined, or a one-take reading.
+// The ?v= changes whenever any reading it could use is re-recorded, so the
+// player fetches the new audio instead of reusing what it loaded before.
+function wholeCardPlayer(card, face, i, fr) {
+  const stamps = [...Object.values(fr.pieces), fr.ownWhole, fr.sharedWhole]
+    .map((r) => r?.recorded_at ?? "").join("|");
+  return el("div", { class: "whole-player" },
+    el("span", { class: "whole-label" }, "Whole card"),
+    el("audio", {
+      controls: true,
+      preload: "metadata",
+      "aria-label": `Whole card: ${face.printed_name ?? face.name}`,
+      src: `/api/printing/${card.id}/play/${i}-text?v=${hashString(stamps)}`,
+    }),
+  );
+}
+
+// A short, stable fingerprint of a string (not for security).
+function hashString(str) {
+  let h = 5381;
+  for (let k = 0; k < str.length; k++) h = (h * 33 + str.charCodeAt(k)) >>> 0;
+  return h.toString(36);
 }
 
 function renderPiece(card, face, i, piece, text) {

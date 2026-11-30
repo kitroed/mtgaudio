@@ -115,6 +115,9 @@ h5 { font-size: 14px; margin: 0; }
   margin-top: 8px;
 }
 textarea.script-edit { margin-top: 8px; font: inherit; font-size: 15px; }
+.whole-player { display: flex; align-items: center; gap: 10px; margin: 6px 0 4px; }
+.whole-label { font-size: 13px; font-weight: 600; white-space: nowrap; }
+.whole-player audio { flex: 1; min-width: 0; }
 /* Pieces of the card text: one compact slot each. */
 .slot.compact { padding: 8px 12px; margin-top: 6px; }
 .slot.compact pre.script { margin-top: 4px; }
