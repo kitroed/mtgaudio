@@ -202,6 +202,10 @@ those for other origins, so other sites can't change your files.
 
 ## Licensing
 
+This project has three layers, each under its own terms:
+
+- **The code** (this repository) is under the [MIT License](LICENSE). It
+  covers the software only, not the recordings or the card text.
 - **Your recordings.** A CC BY-NC 4.0 license covers your performance: the
   audio you record. It doesn't change who owns the words being read.
 - **Card text.** Card names, rules text and flavor text are © Wizards of the
