@@ -10,6 +10,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let current = null;          // Scryfall card object being shown
 let printingStatus = null;   // our server's status for that printing
+let printCount = null;       // how many printings the card has, once loadPrints knows
 let oracleStatus = {};       // oracle_id -> status, for the shared readings
 let savedNotes = "";         // last saved notes, for unsaved-changes tracking
 let recording = null;        // { rec, slotId } while the mic is live
@@ -276,6 +277,7 @@ async function show(card) {
   }
   current = remember(card);
   printingStatus = null;
+  printCount = null;
 
   $("card").hidden = false;
   $("img").src = cardImage(card);
@@ -334,6 +336,10 @@ function renderCardText(card, face, i) {
   const fromScryfall = face.printed_text != null;  // non-English printings only
   const differs = wordingDiffers(card, face, i);   // English, via MTGJSON
   const showOwn = own || fromScryfall || differs || !oref || (canEdit() && openOverrides.has(`${card.id}:${i}`));
+  // Why the shared (English Oracle) slot is the wrong place to read this printing's card.
+  const mismatch = card.lang !== "en"
+    ? `This printing isn't in English (${card.lang}).`
+    : differs ? "This printing's wording differs from Oracle." : null;
 
   let inUse = null;
   if (own) inUse = "this printing's own reading";
@@ -353,22 +359,26 @@ function renderCardText(card, face, i) {
       scope: "oracle",
       id: oref.oid,
       key: oref.key,
-      label: "Shared reading",
-      sub: "Current Oracle wording · used by every printing of this card",
+      label: "Shared by all printings",
+      sub: `Current Oracle wording · plays for ${sharedAudience()} unless a printing has its own reading`,
       text: textScript(face, false),
       reading: shared,
       checkStale: true,
+      note: mismatch && `${mismatch} Read the Oracle text here, and the printed card under “This printing only”.`,
+      caution: mismatch && `${mismatch}\n\nThis records the shared Oracle reading, which plays for every printing. To record the printed card, use “This printing only” instead.\n\nRecord the shared reading?`,
     }) : null,
     showOwn ? renderSlot({
       scope: "printing",
       id: card.id,
       key: ownKey,
-      label: "This printing's wording",
-      sub: fromScryfall
-        ? "Printed wording from Scryfall · plays instead of the shared reading"
-        : differs
-          ? "Printed wording (from MTGJSON), which differs from Oracle · plays instead of the shared reading"
-          : "Edit the script to match the printed card · plays instead of the shared reading",
+      label: "This printing only",
+      sub: [
+        `${card.set_name} #${card.collector_number}${card.lang !== "en" ? ` (${card.lang})` : ""}`,
+        fromScryfall ? "printed wording from Scryfall"
+          : differs ? "printed wording from MTGJSON, which differs from Oracle"
+            : "edit the script to match the printed card",
+        "plays instead of the shared reading",
+      ].join(" · "),
       text: own?.text ?? printingScript(card, face, i),
       reading: own,
       editable: true,
@@ -378,6 +388,11 @@ function renderCardText(card, face, i) {
       onclick: () => { openOverrides.add(`${card.id}:${i}`); renderFaces(); },
     }, "+ Add a reading of this printing's own wording (when it differs from Oracle)"),
   );
+}
+
+function sharedAudience() {
+  if (printCount === 1) return "this card's only printing";
+  return printCount ? `all ${printCount} printings` : "every printing";
 }
 
 // Stable link to whatever this printing plays for a slot (the server picks the
@@ -410,7 +425,7 @@ function renderFlavor(card, face, i) {
   );
 }
 
-function renderSlot({ scope, id, key, label, sub, text, reading, editable, checkStale, flavor }) {
+function renderSlot({ scope, id, key, label, sub, text, reading, editable, checkStale, flavor, note, caution }) {
   editable = editable && canEdit();
   const slotId = `${scope}-${id}-${key}`;
   const isRec = recording?.slotId === slotId;
@@ -434,7 +449,7 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
     script = el("pre", { class: flavor ? "script flavor" : "script" }, text || "(This printing has no text here.)");
   }
   const getText = () => (editable ? script.value : text);
-  const slot = { slotId, scope, id, key, label, getText, exists: !!reading };
+  const slot = { slotId, scope, id, key, label, getText, exists: !!reading, caution };
 
   return el("div", { class: "slot" },
     el("div", { class: "slot-head" },
@@ -442,6 +457,7 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
       el("span", { class: reading ? "pill on" : "pill" }, reading ? "Recorded" : "Not recorded"),
     ),
     sub ? el("p", { class: "caption muted" }, sub) : null,
+    note ? el("p", { class: "warn edit-only" }, `⚠ ${note}`) : null,
     script,
     stale ? el("p", { class: "warn" }, "⚠ The text has changed since this was recorded. It was recorded from:") : null,
     stale ? el("pre", { class: "script old" }, reading.text) : null,
@@ -473,6 +489,7 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
 // --- recording and uploading -------------------------------------------------------------
 
 function confirmReplace(slot) {
+  if (slot.caution && !confirm(slot.caution)) return false;
   if (!slot.exists) return true;
   const shared = slot.scope === "oracle" ? " It's shared by every printing of this card." : "";
   return confirm(`Replace the existing reading (${slot.label.toLowerCase()})?${shared}`);
@@ -610,6 +627,8 @@ async function loadPrints(card) {
   res.data.forEach(remember);
   // Non-English printings aren't in Scryfall's (English) prints list; show this one first.
   const prints = res.data.some((p) => p.id === card.id) ? res.data : [card, ...res.data];
+  printCount = Math.max(res.total_cards ?? 0, prints.length);
+  if (printingStatus) renderFaces();
   const st = await lookup(prints.map((p) => p.id), [...new Set(prints.flatMap(oracleIds))]);
   if (current?.id !== card.id) return;
 

@@ -78,10 +78,10 @@ It's safe to run again: readings that are already MP3 are skipped.
    - a card name (fuzzy matched): `karn scion`
 2. Each face of the card has a **Card text** block and, if the printing has
    flavor text, a **Flavor text** block.
-   - **Shared reading:** the current Oracle wording (name, mana cost, type
-     line, rules text, then P/T, loyalty or defense). Recording it covers every
-     printing of the card.
-   - **This printing's wording:** shown automatically when the printed card
+   - **Shared by all printings:** the current Oracle wording (name, mana
+     cost, type line, rules text, then P/T, loyalty or defense). Recording it
+     covers every printing of the card.
+   - **This printing only:** shown automatically when the printed card
      doesn't match Oracle. Non-English printings use the printed text from
      Scryfall. English printings use the printed text from
      [MTGJSON](https://mtgjson.com) (its `originalText`, which comes from
@@ -91,6 +91,10 @@ It's safe to run again: readings that are already MP3 are skipped.
      where most older cards print the card's name. If neither has it, click **+ Add a reading of this printing's own
      wording**, edit the script to match the physical card, and record.
    - **Flavor text:** always this printing only.
+
+   When this printing's wording differs from Oracle, or it isn't in English,
+   the shared block says so and asks you to confirm before recording into it,
+   so a reading of the physical card doesn't end up shared by every printing.
 3. Press **Record** (your browser asks for the microphone) or **Upload** an
    existing file (mp3, m4a, ogg, opus, webm, wav or flac). The server converts
    everything to MP3 (mono, 96 kbps) so links and embeds play on any device.
