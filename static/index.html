@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Record and organize spoken readings of Magic: The Gathering card text and flavor text, per printing.">
+  <title>MTG Card Readings</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="locked">
+  <header>
+    <h1>MTG Card Readings</h1>
+    <p class="tagline muted">Spoken readings of card text and flavor text, one set per printing.</p>
+    <form id="search" role="search">
+      <input id="q" type="search" autocomplete="off" autofocus spellcheck="false"
+             placeholder="Scryfall URL, set + number (dom 1), Scryfall ID, or card name"
+             aria-label="Card to look up">
+      <button type="submit">Look up</button>
+    </form>
+    <div class="row settings">
+      <form id="unlock" class="lock-only">
+        <label>Write password <input id="password" type="password" autocomplete="current-password"></label>
+        <button type="submit" class="small">Unlock editing</button>
+      </form>
+      <label class="edit-only">Reader credit <input id="reader" type="text" placeholder="Your name or handle" autocomplete="name"></label>
+      <label class="edit-only">License <input id="license" type="text" size="14"></label>
+      <button id="lock" type="button" class="small edit-only needs-password">Lock editing</button>
+    </div>
+    <p id="msg" role="status" aria-live="polite"></p>
+  </header>
+
+  <main>
+    <section id="card" hidden aria-labelledby="name">
+      <a id="img-link" target="_blank" rel="noopener"><img id="img" alt=""></a>
+      <div class="detail">
+        <h2 id="name"></h2>
+        <p id="meta" class="muted"></p>
+        <p class="ids">
+          <code id="sid"></code>
+          <a id="sf" target="_blank" rel="noopener">Scryfall ↗</a>
+        </p>
+
+        <div id="faces"></div>
+
+        <div class="edit-only">
+          <h3>Notes</h3>
+          <textarea id="notes" rows="5" aria-label="Notes for this printing"
+                    placeholder="Pronunciations, retakes needed, etc. (Markdown). Save empty to delete. Only visible with the write password."></textarea>
+          <div class="row">
+            <button id="save" type="button">Save notes</button>
+            <span id="notes-state" class="muted"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="prints-section" hidden>
+      <h3>Printings <span id="prints-note" class="muted"></span></h3>
+      <ul id="prints" class="chips"></ul>
+    </section>
+
+    <section>
+      <h3>Library <button id="refresh" type="button" class="small" aria-label="Refresh library">↻</button></h3>
+      <ul id="library" class="list"></ul>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

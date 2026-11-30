@@ -1,0 +1,12 @@
+name: mtg_audio  # fixed project name, so it doesn't depend on the folder's name
+
+services:
+  mtg_audio:
+    container_name: mtg_audio
+    build: .
+    ports:
+      - "8087:8000"  # host port: pick any free one; the reverse proxy forwards here
+    env_file: .env   # MTG_AUDIO_WRITE_TOKEN=… (deploy.sh creates it on first deploy)
+    volumes:
+      - ./data:/data # readings and notes; back this up
+    restart: unless-stopped

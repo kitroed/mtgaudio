@@ -1,0 +1,31 @@
+#!/bin/sh
+# Example deploy script: copy to deploy.sh and set your host.
+# Syncs the working tree to the server (removing files deleted here) and
+# rebuilds the container there.
+# `up -d --build` only replaces the running container once the new image
+# builds, so a failed build leaves the current version up.
+# data/ (the readings) and .env (the write password) live only on the server:
+# they're excluded, so rsync --delete never touches them.
+set -e
+
+HOST="your-server"            # ssh host or alias from ~/.ssh/config
+REMOTE_DIR="/path/to/mtg_audio"
+
+rsync -avz --progress --delete \
+  --exclude '.git' \
+  --exclude '.venv' \
+  --exclude '__pycache__' \
+  --exclude 'deploy.sh' \
+  --exclude 'data' \
+  --exclude '.env' \
+  ./ "$HOST:$REMOTE_DIR"
+
+# First deploy: create data/ as your user (not root, which Docker would use),
+# and a random write password in .env, readable only by you.
+ssh "$HOST" "cd '$REMOTE_DIR' && mkdir -p data && \
+  if [ ! -f .env ]; then \
+    umask 077; \
+    printf 'MTG_AUDIO_WRITE_TOKEN=%s\n' \"\$(head -c 24 /dev/urandom | base64 | tr '+/' '-_')\" > .env; \
+    echo 'Created .env with a new write password. See it with: cat $REMOTE_DIR/.env'; \
+  fi && \
+  docker compose up -d --build"

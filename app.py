@@ -1,0 +1,383 @@
+"""Audio readings of Magic card text, keyed by Scryfall IDs.
+
+Two scopes, each sharded like Scryfall's image CDN:
+
+    data/oracle/a/b/<oracle_id>/      shared by every printing of a card
+        0-text.mp3                    card text in current Oracle wording
+        0-text.json                   what was read, who read it, license, when
+        1-text.ogg                    second face, for multi-face cards
+
+    data/printings/c/d/<scryfall_id>/ one printing (set + number + language)
+        0-text.m4a                    optional: this printing's own wording;
+        0-text.json                   overrides the shared Oracle reading
+        0-flavor.webm                 this printing's flavor text
+        0-flavor.json
+        notes.md                      optional free-form notes
+
+A reading key is "<face>-<slot>": face is the index into Scryfall's card_faces
+(0 for single-faced cards). Oracle scope only has "text" slots.
+
+Resolving what to play for a printing, per face i:
+    card text = printing "<i>-text" if present, else oracle "<i>-text"
+    flavor    = printing "<i>-flavor"
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from flask import Flask, Response, abort, jsonify, request, send_from_directory
+from werkzeug.exceptions import HTTPException
+
+ROOT = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("MTG_AUDIO_DATA", ROOT / "data")).resolve()
+DEFAULT_LICENSE = os.environ.get("MTG_AUDIO_LICENSE", "CC BY-NC 4.0")
+
+# Password for anything that changes data (and for reading notes). Unset means
+# open, which is only meant for running locally on 127.0.0.1.
+WRITE_TOKEN = os.environ.get("MTG_AUDIO_WRITE_TOKEN", "")
+if os.environ.get("MTG_AUDIO_REQUIRE_TOKEN") and not WRITE_TOKEN:
+    sys.exit("MTG_AUDIO_WRITE_TOKEN must be set (MTG_AUDIO_REQUIRE_TOKEN is on)")
+
+SCOPE_DIRS = {"printing": "printings", "oracle": "oracle"}
+SCOPE = "<any(printing, oracle):scope>"
+KEY_RES = {
+    "printing": re.compile(r"[0-9]-(?:text|flavor)"),
+    "oracle": re.compile(r"[0-9]-text"),
+}
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+AUDIO_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".webm": "audio/webm",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+}
+META_LIMITS = {"text": 20_000, "reader": 200, "license": 100}
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_NOTES_BYTES = 1024 * 1024
+MAX_LOOKUP_IDS = 1000
+
+# Read-only requests (GET, and POST /api/lookup) may come from scryfall.com, e.g.
+# a future userscript. Writes use PUT/DELETE, which need a CORS preflight we never
+# approve, so other sites can't change your files.
+CORS_ORIGIN = "https://scryfall.com"
+
+app = Flask(__name__, static_folder=str(ROOT / "static"), static_url_path="/static")
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+# Make browsers revalidate the page and its JS/CSS, so a redeploy takes effect on reload.
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+
+
+# --- helpers -----------------------------------------------------------------
+
+def valid_id(sid: str) -> str:
+    """Normalize and validate a Scryfall or Oracle ID. This is what keeps paths safe."""
+    sid = sid.lower()
+    if not UUID_RE.fullmatch(sid):
+        abort(400, description="not a Scryfall UUID")
+    return sid
+
+
+def valid_key(scope: str, key: str) -> str:
+    if not KEY_RES[scope].fullmatch(key):
+        hint = '"0-text"' if scope == "oracle" else '"0-text" or "1-flavor"'
+        abort(400, description=f"{scope} reading must look like {hint}")
+    return key
+
+
+def scope_dir(scope: str, sid: str) -> Path:
+    return DATA / SCOPE_DIRS[scope] / sid[0] / sid[1] / sid
+
+
+def audio_files(folder: Path, key: str) -> list[Path]:
+    return [p for ext in AUDIO_TYPES if (p := folder / f"{key}{ext}").is_file()]
+
+
+def read_meta(path: Path) -> dict:
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        return meta if isinstance(meta, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def status(scope: str, sid: str) -> dict:
+    folder = scope_dir(scope, sid)
+    readings = {}
+    if folder.is_dir():
+        for audio in sorted(folder.iterdir()):
+            key = audio.stem
+            if audio.suffix in AUDIO_TYPES and KEY_RES[scope].fullmatch(key) and key not in readings:
+                meta = read_meta(folder / f"{key}.json")
+                readings[key] = {
+                    "audio": audio.name,
+                    "text": meta.get("text"),
+                    "reader": meta.get("reader"),
+                    "license": meta.get("license"),
+                    "recorded_at": meta.get("recorded_at"),
+                }
+    return {"scope": scope, "id": sid, "notes": (folder / "notes.md").is_file(), "readings": readings}
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        os.fchmod(fd, 0o644)  # mkstemp makes files 0600; readings aren't secret
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def prune(folder: Path) -> None:
+    """Remove a reading folder, and its empty shard folders, once nothing is left."""
+    for path in (folder, folder.parent, folder.parent.parent):
+        try:
+            path.rmdir()
+        except OSError:
+            return
+
+
+def form_field(name: str) -> str:
+    value = request.form.get(name, "")
+    if len(value) > META_LIMITS[name]:
+        abort(400, description=f"{name} is too long")
+    return value
+
+
+def normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def id_list(body: dict, field: str) -> list[str]:
+    ids = body.get(field, [])
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        abort(400, description=f"{field} must be a list of strings")
+    return [valid_id(i) for i in ids]
+
+
+# --- pages -------------------------------------------------------------------
+
+STATIC = Path(app.static_folder)
+VERSIONED_ASSETS = ("app.js", "style.css")
+
+
+@app.get("/")
+def index():
+    """The page, with ?v=<content hash> on its JS and CSS.
+
+    Proxies like Nginx Proxy Manager ("Cache Assets") cache .js/.css for a long
+    time regardless of our headers; a new URL per version makes redeploys show
+    up on the next reload.
+    """
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    for name in VERSIONED_ASSETS:
+        digest = hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:12]
+        html = html.replace(f'"/static/{name}"', f'"/static/{name}?v={digest}"')
+    resp = Response(html, mimetype="text/html")
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+@app.get("/api/config")
+def config():
+    return jsonify(default_license=DEFAULT_LICENSE, password_required=bool(WRITE_TOKEN))
+
+
+# --- auth --------------------------------------------------------------------
+
+def authorized() -> bool:
+    if not WRITE_TOKEN:
+        return True
+    scheme, _, given = request.headers.get("Authorization", "").partition(" ")
+    return scheme.lower() == "bearer" and hmac.compare_digest(given.encode(), WRITE_TOKEN.encode())
+
+
+@app.before_request
+def require_password():
+    """Writes (PUT/DELETE) and notes need the password; listening is public."""
+    path = request.path
+    if not path.startswith("/api/"):
+        return
+    protected = request.method in ("PUT", "DELETE") or (request.method == "GET" and path.endswith("/notes"))
+    if protected and not authorized():
+        abort(401, description="password required")
+
+
+@app.get("/api/auth")
+def check_auth():
+    if not authorized():
+        abort(401, description="wrong password")
+    return jsonify(ok=True)
+
+
+# --- status ------------------------------------------------------------------
+
+@app.get(f"/api/{SCOPE}/<sid>")
+def get_status(scope, sid):
+    return jsonify(status(scope, valid_id(sid)))
+
+
+@app.post("/api/lookup")
+def lookup():
+    """Body: {"ids": [scryfall ids], "oracle_ids": [oracle ids]}.
+
+    Returns {"printings": {id: status}, "oracle": {oracle_id: status}}.
+    """
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        abort(400, description='expected {"ids": [...], "oracle_ids": [...]}')
+    ids, oracle_ids = id_list(body, "ids"), id_list(body, "oracle_ids")
+    if len(ids) + len(oracle_ids) > MAX_LOOKUP_IDS:
+        abort(400, description=f"at most {MAX_LOOKUP_IDS} ids per lookup")
+    return jsonify(
+        printings={sid: status("printing", sid) for sid in ids},
+        oracle={oid: status("oracle", oid) for oid in oracle_ids},
+    )
+
+
+@app.get("/api/library")
+def library():
+    """Every printing and Oracle card with readings or notes, newest first."""
+    items = []
+    for scope, dirname in SCOPE_DIRS.items():
+        for folder in (DATA / dirname).glob("*/*/*"):
+            if not folder.is_dir() or not UUID_RE.fullmatch(folder.name):
+                continue
+            s = status(scope, folder.name)
+            if not s["readings"] and not s["notes"]:
+                continue
+            files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")]
+            s["updated"] = max(p.stat().st_mtime for p in files)
+            items.append(s)
+    items.sort(key=lambda i: i["updated"], reverse=True)
+    return jsonify(items)
+
+
+# --- readings ----------------------------------------------------------------
+
+@app.get(f"/api/{SCOPE}/<sid>/audio/<key>")
+def get_audio(scope, sid, key):
+    found = audio_files(scope_dir(scope, valid_id(sid)), valid_key(scope, key))
+    if not found:
+        abort(404, description="no reading recorded")
+    path = found[0]
+    # conditional=True gives Range requests, so players can seek (and Safari plays).
+    return send_from_directory(
+        path.parent, path.name,
+        mimetype=AUDIO_TYPES[path.suffix], conditional=True, max_age=0,
+    )
+
+
+@app.put(f"/api/{SCOPE}/<sid>/audio/<key>")
+def put_audio(scope, sid, key):
+    """Multipart form: audio (file), text (what was read), reader, license.
+
+    Replaces any existing reading for this key.
+    """
+    sid, key = valid_id(sid), valid_key(scope, key)
+    upload = request.files.get("audio")
+    if upload is None:
+        abort(400, description='expected a multipart form with an "audio" file')
+    ext = Path(upload.filename or "").suffix.lower()
+    if ext not in AUDIO_TYPES:
+        abort(400, description=f"audio must be one of: {', '.join(e[1:] for e in AUDIO_TYPES)}")
+    data = upload.read()
+    if not data:
+        abort(400, description="audio file is empty")
+    meta = {
+        # Browsers send multipart text fields with CRLF line endings; store plain \n
+        # so the text matches Scryfall's and the page's change check.
+        "text": normalize_newlines(form_field("text")),
+        "reader": form_field("reader").strip(),
+        "license": form_field("license").strip() or DEFAULT_LICENSE,
+        "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+    folder = scope_dir(scope, sid)
+    atomic_write(folder / f"{key}{ext}", data)
+    atomic_write(folder / f"{key}.json", json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
+    for old in audio_files(folder, key):
+        if old.suffix != ext:
+            old.unlink(missing_ok=True)
+    return jsonify(status(scope, sid))
+
+
+@app.delete(f"/api/{SCOPE}/<sid>/audio/<key>")
+def delete_audio(scope, sid, key):
+    sid, key = valid_id(sid), valid_key(scope, key)
+    folder = scope_dir(scope, sid)
+    for path in audio_files(folder, key):
+        path.unlink(missing_ok=True)
+    (folder / f"{key}.json").unlink(missing_ok=True)
+    prune(folder)
+    return jsonify(status(scope, sid))
+
+
+# --- notes -------------------------------------------------------------------
+
+@app.get(f"/api/{SCOPE}/<sid>/notes")
+def get_notes(scope, sid):
+    path = scope_dir(scope, valid_id(sid)) / "notes.md"
+    if not path.is_file():
+        abort(404, description="no notes")
+    resp = Response(path.read_text(encoding="utf-8"), mimetype="text/markdown")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.put(f"/api/{SCOPE}/<sid>/notes")
+def put_notes(scope, sid):
+    """Body is the raw Markdown. A blank body deletes the notes."""
+    sid = valid_id(sid)
+    data = request.get_data()
+    if len(data) > MAX_NOTES_BYTES:
+        abort(413, description="notes too large")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        abort(400, description="notes must be UTF-8")
+    folder = scope_dir(scope, sid)
+    if text.strip():
+        atomic_write(folder / "notes.md", text.encode("utf-8"))
+    else:
+        (folder / "notes.md").unlink(missing_ok=True)
+        prune(folder)
+    return jsonify(status(scope, sid))
+
+
+# --- plumbing ----------------------------------------------------------------
+
+@app.errorhandler(HTTPException)
+def json_error(e: HTTPException):
+    if request.path.startswith("/api/"):
+        return jsonify(error=e.description), e.code
+    return e
+
+
+@app.after_request
+def cors(resp):
+    if request.path.startswith("/api/") and request.method in ("GET", "HEAD", "POST", "OPTIONS"):
+        resp.headers["Access-Control-Allow-Origin"] = CORS_ORIGIN
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        resp.headers["Vary"] = "Origin"
+    return resp
+
+
+if __name__ == "__main__":
+    # Bound to localhost only: there's no auth on the write routes.
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", 5050)), debug=bool(os.environ.get("DEBUG")))

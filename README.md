@@ -1,0 +1,168 @@
+# MTG Card Readings
+
+A small local tool for recording spoken readings of Magic: The Gathering cards.
+It's meant to be an audio resource for people who would rather hear a card than
+read it. Card text and flavor text are recorded separately, so listeners can
+hear the rules on their own or the flavor on its own.
+
+- **Card text** is recorded once per card and shared by every printing. It's
+  keyed by Scryfall's [`oracle_id`](https://scryfall.com/docs/api/cards), which
+  identifies the card itself across all its printings.
+- **A printing's own wording**, for an older wording or another language, can
+  be recorded separately and plays instead of the shared reading for that
+  printing.
+- **Flavor text** differs between printings, so it's recorded per printing and
+  keyed by the Scryfall ID (one printing in one language).
+
+Recordings are released under **CC BY-NC 4.0** by default. See
+[Licensing](#licensing).
+
+## Run
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python app.py          # http://127.0.0.1:5050
+```
+
+Environment variables:
+
+| Variable | Default | |
+|---|---|---|
+| `PORT` | `5050` | |
+| `MTG_AUDIO_DATA` | `./data` | where readings are stored |
+| `MTG_AUDIO_LICENSE` | `CC BY-NC 4.0` | license recorded for new readings, unless the page overrides it |
+| `DEBUG` | unset | `1` turns on Flask's reloader |
+
+Run this way, the server listens on `127.0.0.1` only. Unless you set
+`MTG_AUDIO_WRITE_TOKEN`, it doesn't ask for a password.
+
+## Deploying
+
+The app runs as one Docker container (see `Dockerfile` and
+`docker-compose.yml`, which uses gunicorn) behind a reverse proxy for HTTPS.
+Browsers only allow microphone recording on HTTPS pages, or on `localhost`.
+
+1. Copy `deploy.sh.example` to `deploy.sh`, set `HOST` and `REMOTE_DIR`, and
+   run `sh deploy.sh`. It rsyncs the source to the server and runs
+   `docker compose up -d --build` there.
+2. On the first deploy it creates `data/` and a `.env` containing a random
+   `MTG_AUDIO_WRITE_TOKEN` (mode 600). Both exist only on the server, and the
+   rsync excludes them, so redeploys never touch your readings or the
+   password. The container refuses to start without the password.
+3. Point a reverse proxy at the container's host port (8087 in
+   `docker-compose.yml`) over plain HTTP, and serve HTTPS from the proxy.
+
+**Who can do what:** anyone can browse and listen. Recording, uploading,
+deleting and notes need the write password, which you enter once on the page
+with **Unlock editing**. It's sent as `Authorization: Bearer <password>`. To
+change it, edit `.env` on the server and run `docker compose up -d`.
+
+Back up `data/` on the server. Everything else can be redeployed.
+
+## Recording
+
+1. Find a printing by pasting any of these into the search box:
+   - a Scryfall URL, such as `https://scryfall.com/card/dom/1/karn-scion-of-urza`
+   - a set code and collector number, with an optional language: `dom 1`, `war 1★ ja`, `plst XLN-123`
+   - a Scryfall ID
+   - a card name (fuzzy matched): `karn scion`
+2. Each face of the card has a **Card text** block and, if the printing has
+   flavor text, a **Flavor text** block.
+   - **Shared reading:** the current Oracle wording (name, mana cost, type
+     line, rules text, then P/T, loyalty or defense). Recording it covers every
+     printing of the card.
+   - **This printing's wording:** shown automatically for non-English
+     printings, using the printed text from Scryfall. For an English printing
+     whose wording differs from Oracle, click **+ Add a reading of this
+     printing's own wording**, edit the script to match the physical card, and
+     record. Scryfall doesn't have printed wording for English cards.
+   - **Flavor text:** always this printing only.
+3. Press **Record** (your browser asks for the microphone) or **Upload** an
+   existing file (mp3, m4a, ogg, opus, webm, wav or flac).
+
+Double-faced, split, adventure and similar cards get a block for each face.
+
+Each reading saves the exact text that was read. If the Oracle wording or the
+flavor text later changes, for example after an erratum, the page warns you
+and shows the old wording so you can re-record. Printing-specific readings
+aren't checked this way, because a printed card's wording never changes.
+
+Set **Reader credit** and **License** once; the browser remembers them. They're
+stored with every reading you make, because CC BY attribution needs the
+reader's name.
+
+The **Printings** row shows every printing of the card with how many of its
+readings are covered, such as `🎧 1/2` or `✓ 2/2`. An English printing's card
+text counts as covered by the shared reading. Other languages need a reading in
+their own language to count as covered. The **Library** lists everything you've
+recorded. Pages are deep-linkable as `http://127.0.0.1:5050/#<scryfall-id>`.
+
+## Storage
+
+```
+data/oracle/a/b/<oracle_id>/           shared by every printing
+    0-text.mp3                         card text, current Oracle wording
+    0-text.json                        {"text", "reader", "license", "recorded_at"}
+    1-text.ogg                         second face (multi-face cards)
+
+data/printings/c/d/<scryfall_id>/      one printing
+    0-text.webm                        optional: this printing's own wording
+    0-text.json
+    0-flavor.m4a                       this printing's flavor text
+    0-flavor.json
+    notes.md                           optional notes (pronunciations, retakes, …)
+```
+
+Folders are sharded by the first two characters of the ID, the way Scryfall's
+image CDN does it. A reading key is `<face>-<slot>`: `face` is the index into
+Scryfall's `card_faces` (always `0` for single-faced cards), and `slot` is
+`text` or `flavor`. Oracle folders only hold `text`. Reversible cards are the
+exception: each face has its own `oracle_id`, so each face's shared reading is
+`0-text` under that face's `oracle_id`.
+
+Every name is URL- and filesystem-safe. Back up `data/` and you have everything.
+
+### Which reading plays for a printing
+
+For face `i` of a printing:
+
+- **Card text:** `printings/<scryfall_id>/<i>-text` if it exists, otherwise
+  `oracle/<oracle_id>/<i>-text`.
+- **Flavor text:** `printings/<scryfall_id>/<i>-flavor`.
+
+## API
+
+`<scope>` is `printing` (with a Scryfall ID) or `oracle` (with an `oracle_id`).
+
+| Method | Path | |
+|---|---|---|
+| GET | `/api/<scope>/<id>` | `{scope, id, notes, readings: {"0-text": {audio, text, reader, license, recorded_at}, …}}` |
+| POST | `/api/lookup` | body `{"ids": [...], "oracle_ids": [...]}` → `{"printings": {id: status}, "oracle": {oracle_id: status}}` |
+| GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
+| GET | `/api/<scope>/<id>/audio/<key>` | the audio file; supports Range requests, so players can seek |
+| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; replaces any existing reading |
+| DELETE | `/api/<scope>/<id>/audio/<key>` | removes the reading and its metadata |
+| GET / PUT | `/api/<scope>/<id>/notes` | raw Markdown; PUT with a blank body deletes the notes |
+
+The read routes send CORS headers for `https://scryfall.com`, so a userscript
+running on Scryfall (which knows both IDs for the card on screen) could look up
+and play readings. Writes use PUT and DELETE, and the server never approves
+those for other origins, so other sites can't change your files.
+
+## Licensing
+
+- **Your recordings.** A CC BY-NC 4.0 license covers your performance: the
+  audio you record. It doesn't change who owns the words being read.
+- **Card text.** Card names, rules text and flavor text are © Wizards of the
+  Coast. Publishing readings of them relies on Wizards'
+  [Fan Content Policy](https://company.wizards.com/en/legal/fancontentpolicy).
+  That policy requires the content to be free to access, and it requires a
+  notice like: *"MTG Card Readings is unofficial Fan Content permitted under
+  the Fan Content Policy. Not approved/endorsed by Wizards. Portions of the
+  materials used are property of Wizards of the Coast. ©Wizards of the Coast
+  LLC."* CC BY-NC is compatible with this because both rule out commercial
+  use, but check the current policy before you publish.
+- **Scryfall data.** Card data comes from the
+  [Scryfall API](https://scryfall.com/docs/api). Their terms ask you not to
+  paywall it and not to imply Scryfall endorses your project.

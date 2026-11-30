@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+deploy.sh
+# Your readings and notes. Remove this line if you want them in git.
+data/
