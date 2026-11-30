@@ -81,11 +81,15 @@ It's safe to run again: readings that are already MP3 are skipped.
    - **Shared reading:** the current Oracle wording (name, mana cost, type
      line, rules text, then P/T, loyalty or defense). Recording it covers every
      printing of the card.
-   - **This printing's wording:** shown automatically for non-English
-     printings, using the printed text from Scryfall. For an English printing
-     whose wording differs from Oracle, click **+ Add a reading of this
-     printing's own wording**, edit the script to match the physical card, and
-     record. Scryfall doesn't have printed wording for English cards.
+   - **This printing's wording:** shown automatically when the printed card
+     doesn't match Oracle. Non-English printings use the printed text from
+     Scryfall. English printings use the printed text from
+     [MTGJSON](https://mtgjson.com) (its `originalText`, which comes from
+     Gatherer), because Scryfall only stores Oracle wording for English cards.
+     A printing whose only difference is a self-reference doesn't count as
+     different. Since Oracle's 2024 update, Oracle text says "this creature"
+     where most older cards print the card's name. If neither has it, click **+ Add a reading of this printing's own
+     wording**, edit the script to match the physical card, and record.
    - **Flavor text:** always this printing only.
 3. Press **Record** (your browser asks for the microphone) or **Upload** an
    existing file (mp3, m4a, ogg, opus, webm, wav or flac). The server converts
@@ -190,6 +194,7 @@ Every audio URL is public, and you can link to it or embed it directly:
 | POST | `/api/lookup` | body `{"ids": [...], "oracle_ids": [...]}` → `{"printings": {id: status}, "oracle": {oracle_id: status}}` |
 | GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
 | GET | `/api/<scope>/<id>/audio/<key>` | the audio file; supports Range requests, so players can seek |
+| GET | `/api/printing/<id>/printed?set=<code>` | an English printing's printed wording from MTGJSON: `{"faces": [{"text", "type"}, …]}` |
 | GET | `/api/printing/<id>/play/<key>` | 302 to the audio this printing plays: its own reading, else the shared Oracle one (card text only) |
 | PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; replaces any existing reading |
 | DELETE | `/api/<scope>/<id>/audio/<key>` | removes the reading and its metadata |
@@ -220,3 +225,7 @@ This project has three layers, each under its own terms:
 - **Scryfall data.** Card data comes from the
   [Scryfall API](https://scryfall.com/docs/api). Their terms ask you not to
   paywall it and not to imply Scryfall endorses your project.
+- **MTGJSON data.** The printed wording of English printings comes from
+  [MTGJSON](https://mtgjson.com). The server downloads one set file the first
+  time a card from that set is viewed, and keeps only the printed wording in
+  memory.

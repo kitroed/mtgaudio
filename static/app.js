@@ -18,6 +18,7 @@ let writeToken = localStorage.getItem("writeToken");
 const cardCache = new Map();     // scryfall id -> card
 const oracleCache = new Map();   // oracle id -> a card with that Oracle identity
 const drafts = new Map();        // edited scripts for printing-specific readings
+const printedCache = new Map();  // English card id -> printed wording per face (MTGJSON), or null
 const openOverrides = new Set(); // "<card id>:<face>" where the user asked to add one
 
 // --- what gets read ------------------------------------------------------------------
@@ -40,6 +41,35 @@ function textScript(face, printed) {
   if (face.loyalty != null) lines.push(`Loyalty: ${face.loyalty}`);
   if (face.defense != null) lines.push(`Defense: ${face.defense}`);
   return lines.join("\n");
+}
+
+// MTGJSON's printed wording ({text, type}) for face i of an English printing, if loaded.
+function printedWording(card, i) {
+  return printedCache.get(card.id)?.[i] ?? null;
+}
+
+// The script for a printing's own reading: Scryfall's printed text for non-English
+// printings, MTGJSON's for English ones, or the Oracle text as a starting point.
+function printingScript(card, face, i) {
+  if (card.lang !== "en") return textScript(face, true);
+  const p = printedWording(card, i);
+  if (!p?.text) return textScript(face, false);
+  return textScript({ ...face, printed_type_line: p.type, printed_text: p.text }, true);
+}
+
+// Oracle's 2024 update changed self-references ("Acrobatic Cheerleader") to "this
+// creature" and the like, so most older cards' printed wording differs only there.
+const SELF_REF = /\bthis (?:creature|artifact|enchantment|land|planeswalker|battle|permanent|spell|card|Aura|Equipment|Vehicle|Saga|Class|Case|Room|token)\b/gi;
+
+function withoutSelfRefs(script, face) {
+  return script.replace(SELF_REF, "~").split(face.name).join("~");
+}
+
+// Whether an English printing's printed wording really differs from the current
+// Oracle text (ignoring self-references, which every reading can pass over).
+function wordingDiffers(card, face, i) {
+  return card.lang === "en" && !!printedWording(card, i)?.text
+    && !sameText(withoutSelfRefs(printingScript(card, face, i), face), withoutSelfRefs(textScript(face, false), face));
 }
 
 function flavorScript(face, card, i) {
@@ -259,7 +289,22 @@ async function show(card) {
   $("faces").replaceChildren();
   history.replaceState(null, "", `#${card.id}`);
 
-  await Promise.all([refreshStatus(), loadNotes(), loadPrints(card)]);
+  await Promise.all([refreshStatus(), loadNotes(), loadPrints(card), loadPrinted(card)]);
+}
+
+// Printed wording for English printings comes from MTGJSON, via our server. It's
+// optional: without it, the printing's own script starts from the Oracle text.
+async function loadPrinted(card) {
+  if (card.lang !== "en" || printedCache.has(card.id)) return;
+  let faces = null;
+  try {
+    const r = await fetch(`/api/printing/${card.id}/printed?set=${encodeURIComponent(card.set)}`);
+    if (r.ok) faces = (await r.json()).faces;
+  } catch {
+    // network trouble: carry on without it
+  }
+  printedCache.set(card.id, faces);
+  if (current?.id === card.id && printingStatus) renderFaces();
 }
 
 async function refreshStatus() {
@@ -286,8 +331,9 @@ function renderCardText(card, face, i) {
   const shared = oref && oracleStatus[oref.oid]?.readings[oref.key];
   const ownKey = `${i}-text`;
   const own = printingStatus.readings[ownKey];
-  const hasPrinted = face.printed_text != null;  // Scryfall has printed wording (non-English only)
-  const showOwn = own || hasPrinted || !oref || (canEdit() && openOverrides.has(`${card.id}:${i}`));
+  const fromScryfall = face.printed_text != null;  // non-English printings only
+  const differs = wordingDiffers(card, face, i);   // English, via MTGJSON
+  const showOwn = own || fromScryfall || differs || !oref || (canEdit() && openOverrides.has(`${card.id}:${i}`));
 
   let inUse = null;
   if (own) inUse = "this printing's own reading";
@@ -318,10 +364,12 @@ function renderCardText(card, face, i) {
       id: card.id,
       key: ownKey,
       label: "This printing's wording",
-      sub: hasPrinted
+      sub: fromScryfall
         ? "Printed wording from Scryfall · plays instead of the shared reading"
-        : "Edit the script to match the printed card · plays instead of the shared reading",
-      text: own?.text ?? textScript(face, true),
+        : differs
+          ? "Printed wording (from MTGJSON), which differs from Oracle · plays instead of the shared reading"
+          : "Edit the script to match the printed card · plays instead of the shared reading",
+      text: own?.text ?? printingScript(card, face, i),
       reading: own,
       editable: true,
     }) : el("button", {

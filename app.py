@@ -367,14 +367,17 @@ def put_audio(scope, sid, key):
 
 
 SCRYFALL_API = "https://api.scryfall.com"
-SCRYFALL_HEADERS = {"User-Agent": "mtg_audio/1.0", "Accept": "application/json"}
+
+
+def fetch_json(url: str, timeout: float) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "mtg_audio/1.0", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
 
 
 def fetch_card(sid: str) -> dict:
     """One printing's data from Scryfall."""
-    req = urllib.request.Request(f"{SCRYFALL_API}/cards/{sid}", headers=SCRYFALL_HEADERS)
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.load(resp)
+    return fetch_json(f"{SCRYFALL_API}/cards/{sid}", timeout=10)
 
 
 @lru_cache(maxsize=4096)
@@ -425,6 +428,65 @@ def play(sid, key):
         if ref and audio_files(scope_dir("oracle", ref[0]), ref[1]):
             return redirect(url_for("get_audio", scope="oracle", sid=ref[0], key=ref[1]))
     abort(404, description="no reading recorded")
+
+
+# Scryfall only has printed wording for non-English printings. MTGJSON has it for
+# English ones too ("originalText", from Gatherer), in one static file per set.
+MTGJSON_API = "https://mtgjson.com/api/v5"
+SET_CODE_RE = re.compile(r"[a-z0-9]{2,8}")
+
+
+@lru_cache(maxsize=64)
+def printed_wording(set_code: str) -> dict[str, list[dict]]:
+    """Scryfall ID -> printed wording of each face, for one set, from MTGJSON.
+
+    Only the few fields we need are kept, so caching a set is cheap even when its
+    file is large. Failures raise, so they aren't cached.
+    """
+    code = set_code.upper()
+    try:
+        data = fetch_json(f"{MTGJSON_API}/{code}.json", timeout=30)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        # Set codes that are reserved file names on Windows (CON) get a trailing "_".
+        data = fetch_json(f"{MTGJSON_API}/{code}_.json", timeout=30)
+    faces: dict[str, list[tuple[str, dict]]] = {}
+    for card in data.get("data", {}).get("cards", []):
+        sid = card.get("identifiers", {}).get("scryfallId")
+        if not sid:
+            continue
+        text, type_line = card.get("originalText"), card.get("originalType")
+        if text and " // " in text:
+            text = None  # split and Room cards: both halves in one string, not per face
+        if type_line:
+            type_line = type_line.replace("\u2013", "\u2014")  # Gatherer's en dash; Scryfall uses em
+        faces.setdefault(sid, []).append((card.get("side") or "a", {"text": text, "type": type_line}))
+    return {sid: [f for _, f in sorted(fs, key=lambda s: s[0])] for sid, fs in faces.items()}
+
+
+@app.get("/api/printing/<sid>/printed")
+def get_printed(sid):
+    """The printed (not Oracle) wording of an English printing: {"faces": [{text, type}, ...]}.
+
+    Takes ?set=<Scryfall set code>, which the page already knows.
+    """
+    sid = valid_id(sid)
+    set_code = request.args.get("set", "").lower()
+    if not SET_CODE_RE.fullmatch(set_code):
+        abort(400, description="expected ?set=<set code>")
+    try:
+        wording = printed_wording(set_code)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            abort(404, description="MTGJSON doesn't have that set")
+        abort(502, description=f"MTGJSON lookup failed (HTTP {e.code})")
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        abort(502, description="MTGJSON lookup failed")
+    faces = wording.get(sid)
+    if not faces:
+        abort(404, description="MTGJSON doesn't have that printing")
+    return {"faces": faces}, {"Cache-Control": "public, max-age=86400"}
 
 
 @app.delete(f"/api/{SCOPE}/<sid>/audio/<key>")
