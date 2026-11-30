@@ -579,20 +579,82 @@ def printing_refs(sid: str) -> tuple[dict, ...]:
 
 PLAY_KEY_RE = re.compile(rf"([0-9])-(text|flavor|{'|'.join(PIECES)})")
 
+# Whole-card audio joined from the pieces, cached by what went into it. The name
+# changes whenever a piece is re-recorded, so the files never change and can be
+# cached forever; old ones are just left behind (data/cache is safe to delete).
+JOINED = DATA / "cache" / "joined"
+JOINED_RE = re.compile(r"[0-9a-f]{24}")
+JOIN_GAP = 0.4  # seconds of silence between pieces
+
+
+def joined_audio(paths: list[Path]) -> str:
+    """Join audio files into one MP3, with a short pause between them. Returns its ID."""
+    signature = [[str(p.relative_to(DATA)), p.stat().st_mtime_ns, p.stat().st_size] for p in paths]
+    digest = hashlib.sha256(json.dumps([JOIN_GAP, MP3_ARGS, signature]).encode()).hexdigest()[:24]
+    out = JOINED / f"{digest}.mp3"
+    if out.is_file():
+        return digest
+    JOINED.mkdir(parents=True, exist_ok=True)
+    inputs, chains = [], []
+    for n, path in enumerate(paths):
+        inputs += ["-i", str(path)]
+        pad = f",apad=pad_dur={JOIN_GAP}" if n < len(paths) - 1 else ""
+        chains.append(f"[{n}:a]aresample=44100,aformat=channel_layouts=mono{pad}[a{n}]")
+    graph = ";".join(chains) + ";" + "".join(f"[a{n}]" for n in range(len(paths))) + f"concat=n={len(paths)}:v=0:a=1[out]"
+    with tempfile.TemporaryDirectory(dir=JOINED, prefix=".tmp-") as tmp:
+        tmp_out = Path(tmp) / "out.mp3"
+        subprocess.run(
+            [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *inputs,
+             "-filter_complex", graph, "-map", "[out]", *MP3_ARGS, str(tmp_out)],
+            check=True, capture_output=True, timeout=FFMPEG_TIMEOUT,
+        )
+        tmp_out.chmod(0o644)
+        os.replace(tmp_out, out)  # atomic, so concurrent requests can't see half a file
+    return digest
+
+
+def whole_card(refs: dict) -> tuple[str, str | Ref] | None:
+    """What a face's whole-card link plays: ("joined", id) or ("reading", ref).
+
+    The pieces, joined, once every piece is recorded. Until then, a whole-card
+    reading in one take: the printing's own, else the Oracle card's. A printing's
+    own whole-card reading also wins over complete pieces whose rules text is the
+    shared Oracle one, since it's in the printing's own wording.
+    """
+    own, shared = find_reading(refs["whole"][:1]), find_reading(refs["whole"][1:])
+    hits = {piece: find_reading(cands) for piece, cands in refs["pieces"]}
+    complete = FFMPEG and hits and all(hits.values())
+    rules_own = hits.get("rules") is None or hits["rules"][0][0] == "printing"
+    if complete and (rules_own or not own):
+        try:
+            return "joined", joined_audio([hit[1] for hit in hits.values()])
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+            stderr = getattr(e, "stderr", b"") or b""
+            app.logger.warning("joining pieces failed: %s %s", e, stderr.decode(errors="replace")[-500:])
+    hit = own or shared
+    return ("reading", hit[0]) if hit else None
+
+
+@app.get("/api/joined/<digest>")
+def get_joined(digest):
+    if not JOINED_RE.fullmatch(digest) or not (JOINED / f"{digest}.mp3").is_file():
+        abort(404, description="no such joined audio")
+    return send_from_directory(JOINED, f"{digest}.mp3", mimetype="audio/mpeg", conditional=True, max_age=31536000)
+
 
 @app.get("/api/printing/<sid>/play/<key>")
 def play(sid, key):
     """Redirect to the audio a printing actually plays, for linking and embedding.
 
-    key is "<face>-<slot>": "text" for the whole card, "flavor", or one piece
-    ("name", "cost", "type", "rules", "pt", "loyalty", "defense"). The printing's
-    own reading wins; otherwise the shared one.
+    key is "<face>-<slot>": "text" for the whole card (see whole_card), "flavor",
+    or one piece ("name", "cost", "type", "rules", "pt", "loyalty", "defense").
+    The printing's own reading wins; otherwise the shared one.
     """
     sid = valid_id(sid)
     if not (m := PLAY_KEY_RE.fullmatch(key)):
         abort(400, description=f'play key must look like "0-text", "0-flavor" or "0-<{"|".join(PIECES)}>"')
     face, slot = int(m[1]), m[2]
-    if KEY_RES["printing"].fullmatch(key) and audio_files(scope_dir("printing", sid), key):
+    if slot != "text" and KEY_RES["printing"].fullmatch(key) and audio_files(scope_dir("printing", sid), key):
         return redirect(url_for("get_audio", scope="printing", sid=sid, key=key))  # no Scryfall needed
     try:
         refs = printing_refs(sid)
@@ -604,8 +666,15 @@ def play(sid, key):
         abort(502, description="Scryfall lookup failed")
     if face >= len(refs):
         abort(404, description="the printing has no such face")
-    candidates = {"text": refs[face]["whole"], "flavor": refs[face]["flavor"], **dict(refs[face]["pieces"])}
-    if hit := find_reading(candidates.get(slot, [])):
+    if slot == "text":
+        result = whole_card(refs[face])
+        if result and result[0] == "joined":
+            return redirect(url_for("get_joined", digest=result[1]))
+        hit = (result[1], None) if result else None
+    else:
+        candidates = {"flavor": refs[face]["flavor"], **dict(refs[face]["pieces"])}
+        hit = find_reading(candidates.get(slot, []))
+    if hit:
         scope, rid, rkey = hit[0]
         return redirect(url_for("get_audio", scope=scope, sid=rid, key=rkey))
     abort(404, description="no reading recorded")
