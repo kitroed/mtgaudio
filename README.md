@@ -96,6 +96,10 @@ readings.
    - a set code and collector number, with an optional language: `dom 1`, `war 1★ ja`, `plst XLN-123`
    - a Scryfall ID
    - a card name (fuzzy matched): `karn scion`
+
+   Or press **🎲 Random** for a random paper card (no tokens, art cards or
+   joke sets) that still needs readings. To narrow it down, type a Scryfall
+   search with a filter first, such as `t:creature set:dom` or `cmc<3`.
 2. Each face of the card has a **Card text** block and, if the printing has
    flavor text, a **Flavor text** block. The Card text block has a slot for
    each piece the face has:

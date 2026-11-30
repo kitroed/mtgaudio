@@ -365,6 +365,34 @@ async function resolve(q) {
   return scryfall(`/cards/named?fuzzy=${encodeURIComponent(q.name)}`);
 }
 
+// Real cards with text to read: no tokens, emblems, art cards, joke sets or
+// digital-only cards.
+const RANDOM_FILTER = "game:paper -is:funny -t:token -t:emblem -layout:art_series -layout:double_faced_token";
+const RANDOM_TRIES = 5;
+
+// The search box narrows Random down when it holds a Scryfall search with a
+// filter (t:creature, set:dom, cmc<3, …), not a name, URL or set + number.
+function randomFilter() {
+  const q = $("q").value.trim();
+  return /\b[a-z]+[:<>=]/i.test(q) && !q.includes("://") ? q : "";
+}
+
+// A random card to record, preferring one whose readings aren't all done. Tries a
+// few times, then settles for whatever it got (almost everything needs readings).
+async function randomCard() {
+  const extra = randomFilter();
+  const q = extra ? `(${extra}) ${RANDOM_FILTER}` : RANDOM_FILTER;
+  let card;
+  for (let n = 0; n < RANDOM_TRIES; n++) {
+    if (n) await sleep(100);  // be polite to Scryfall
+    card = await scryfall(`/cards/random?q=${encodeURIComponent(q)}`);
+    await prepareKeys([card]);
+    const { need, have } = coverage(card, await lookup([card.id], oracleIds(card), phraseKeys([card])));
+    if (have < need) break;
+  }
+  return card;
+}
+
 // --- showing a printing ----------------------------------------------------------------
 
 function notesDirty() {
@@ -976,6 +1004,14 @@ $("search").addEventListener("submit", guard(async (e) => {
   if (!q) return;
   say("Looking up…");
   const card = await resolve(q);
+  say("");
+  await show(card);
+}));
+
+$("random").addEventListener("click", guard(async () => {
+  const filter = randomFilter();
+  say(filter ? `Picking a random card matching ${filter}…` : "Picking a random card…");
+  const card = await randomCard();
   say("");
   await show(card);
 }));
