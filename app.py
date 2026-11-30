@@ -27,6 +27,8 @@ import hmac
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -66,6 +68,14 @@ AUDIO_TYPES = {
     ".flac": "audio/flac",
 }
 META_LIMITS = {"text": 20_000, "reader": 200, "license": 100}
+
+# Readings are converted to MP3 so links and embeds play everywhere (webm and
+# ogg don't, on some devices). The upload is kept as <key>.source.<ext> so it can
+# be re-encoded later. Without ffmpeg (e.g. running locally), uploads are stored
+# as they are.
+FFMPEG = shutil.which("ffmpeg")
+MP3_ARGS = ["-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k"]  # mono speech
+FFMPEG_TIMEOUT = 300
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_NOTES_BYTES = 1024 * 1024
 MAX_LOOKUP_IDS = 1000
@@ -143,6 +153,40 @@ def atomic_write(path: Path, data: bytes) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def source_files(folder: Path, key: str) -> list[Path]:
+    return [p for ext in AUDIO_TYPES if (p := folder / f"{key}.source{ext}").is_file()]
+
+
+def to_mp3(data: bytes, ext: str, workdir: Path) -> bytes:
+    """Encode audio as MP3. Raises CalledProcessError/TimeoutExpired on bad input."""
+    with tempfile.TemporaryDirectory(dir=workdir, prefix=".tmp-") as tmp:
+        src, out = Path(tmp) / f"in{ext}", Path(tmp) / "out.mp3"
+        src.write_bytes(data)
+        subprocess.run(
+            [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), *MP3_ARGS, str(out)],
+            check=True, capture_output=True, timeout=FFMPEG_TIMEOUT,
+        )
+        return out.read_bytes()
+
+
+def store_audio(folder: Path, key: str, data: bytes, ext: str) -> None:
+    """Save a reading's audio (as MP3 when ffmpeg is available) and drop older formats."""
+    folder.mkdir(parents=True, exist_ok=True)
+    source = None
+    if FFMPEG and ext != ".mp3":
+        mp3 = to_mp3(data, ext, folder)  # first, so bad input fails before anything changes
+        source = folder / f"{key}.source{ext}"
+        atomic_write(source, data)
+        data, ext = mp3, ".mp3"
+    atomic_write(folder / f"{key}{ext}", data)
+    for old in audio_files(folder, key):
+        if old.suffix != ext:
+            old.unlink(missing_ok=True)
+    for old in source_files(folder, key):
+        if old != source:
+            old.unlink(missing_ok=True)
 
 
 def prune(folder: Path) -> None:
@@ -311,11 +355,14 @@ def put_audio(scope, sid, key):
     }
 
     folder = scope_dir(scope, sid)
-    atomic_write(folder / f"{key}{ext}", data)
+    try:
+        store_audio(folder, key, data, ext)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        stderr = getattr(e, "stderr", b"") or b""
+        app.logger.warning("ffmpeg failed for %s/%s/%s: %s", scope, sid, key, stderr.decode(errors="replace")[-500:])
+        prune(folder)
+        abort(400, description="couldn't read that audio file")
     atomic_write(folder / f"{key}.json", json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
-    for old in audio_files(folder, key):
-        if old.suffix != ext:
-            old.unlink(missing_ok=True)
     return jsonify(status(scope, sid))
 
 
@@ -384,11 +431,35 @@ def play(sid, key):
 def delete_audio(scope, sid, key):
     sid, key = valid_id(sid), valid_key(scope, key)
     folder = scope_dir(scope, sid)
-    for path in audio_files(folder, key):
+    for path in audio_files(folder, key) + source_files(folder, key):
         path.unlink(missing_ok=True)
     (folder / f"{key}.json").unlink(missing_ok=True)
     prune(folder)
     return jsonify(status(scope, sid))
+
+
+@app.cli.command("transcode")
+def transcode_existing():
+    """Convert existing non-MP3 readings to MP3, keeping the originals as sources.
+
+    Run in the container: docker exec mtg_audio flask --app app transcode
+    """
+    if not FFMPEG:
+        sys.exit("ffmpeg not found")
+    done = failed = 0
+    for scope, dirname in SCOPE_DIRS.items():
+        for folder in sorted((DATA / dirname).glob("*/*/*")):
+            for audio in sorted(folder.iterdir()):
+                if audio.suffix == ".mp3" or audio.suffix not in AUDIO_TYPES or not KEY_RES[scope].fullmatch(audio.stem):
+                    continue
+                try:
+                    store_audio(folder, audio.stem, audio.read_bytes(), audio.suffix)
+                    done += 1
+                    print(f"converted {scope}/{folder.name}/{audio.name}")
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    failed += 1
+                    print(f"FAILED    {scope}/{folder.name}/{audio.name}")
+    print(f"{done} converted, {failed} failed")
 
 
 # --- notes -------------------------------------------------------------------

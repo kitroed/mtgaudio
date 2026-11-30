@@ -60,6 +60,15 @@ change it, edit `.env` on the server and run `docker compose up -d`.
 
 Back up `data/` on the server. Everything else can be redeployed.
 
+To convert readings saved before MP3 conversion existed (or saved while
+ffmpeg was unavailable), run:
+
+```sh
+docker exec mtg_audio flask --app app transcode
+```
+
+It's safe to run again: readings that are already MP3 are skipped.
+
 ## Recording
 
 1. Find a printing by pasting any of these into the search box:
@@ -79,7 +88,10 @@ Back up `data/` on the server. Everything else can be redeployed.
      record. Scryfall doesn't have printed wording for English cards.
    - **Flavor text:** always this printing only.
 3. Press **Record** (your browser asks for the microphone) or **Upload** an
-   existing file (mp3, m4a, ogg, opus, webm, wav or flac).
+   existing file (mp3, m4a, ogg, opus, webm, wav or flac). The server converts
+   everything to MP3 (mono, 96 kbps) so links and embeds play on any device.
+   It keeps the original file alongside. Running locally without ffmpeg, files
+   are stored as uploaded.
 
 Double-faced, split, adventure and similar cards get a block for each face.
 
@@ -103,16 +115,23 @@ recorded. Pages are deep-linkable as `http://127.0.0.1:5050/#<scryfall-id>`.
 ```
 data/oracle/a/b/<oracle_id>/           shared by every printing
     0-text.mp3                         card text, current Oracle wording
+    0-text.source.webm                 the original recording, before MP3 conversion
     0-text.json                        {"text", "reader", "license", "recorded_at"}
-    1-text.ogg                         second face (multi-face cards)
+    1-text.mp3                         second face (multi-face cards)
 
 data/printings/c/d/<scryfall_id>/      one printing
-    0-text.webm                        optional: this printing's own wording
+    0-text.mp3                         optional: this printing's own wording
     0-text.json
-    0-flavor.m4a                       this printing's flavor text
+    0-flavor.mp3                       this printing's flavor text
+    0-flavor.source.m4a
     0-flavor.json
     notes.md                           optional notes (pronunciations, retakes, …)
 ```
+
+The `.source.*` files are the originals as recorded or uploaded. They're only
+there so a reading can be re-encoded later without losing more quality, and
+the app never serves them. An upload that's already MP3 is stored as is, with
+no source file.
 
 Folders are sharded by the first two characters of the ID, the way Scryfall's
 image CDN does it. A reading key is `<face>-<slot>`: `face` is the index into
