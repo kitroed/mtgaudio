@@ -24,6 +24,8 @@ const textKeys = new Map();      // "<kind>\0<text>" -> "<kind>-<hash>", for sha
 let flavorCounts = new Map();    // flavor key -> how many of the card's printings have that text
 const printedCache = new Map();  // English card id -> printed wording per face (MTGJSON), or null
 const openOverrides = new Set(); // "<card id>:<face>" where the user asked to add one
+const openTakes = new Set();     // slot ids whose list of takes is expanded
+let voice = localStorage.getItem("voice") ?? "";  // the listener's preferred reader, or ""
 
 // --- what gets read ------------------------------------------------------------------
 
@@ -194,6 +196,34 @@ function faceReadings(card, face, i, st) {
   const plays = complete && (rulesOwn || !ownWhole) ? "pieces"
     : ownWhole ? "own whole" : sharedWhole ? "shared whole" : null;
   return { pieces, complete, ownWhole, sharedWhole, plays, covered: plays === "pieces" || plays === "own whole" || (en && !!sharedWhole) };
+}
+
+// --- takes -------------------------------------------------------------------------------
+
+// Each slot can have several takes, possibly by different readers. A slot plays
+// its chosen take, else its newest; a listener's preferred voice wins wherever
+// that reader recorded one. Mirrors Slot in app.py.
+function readerKey(name) {
+  return (name ?? "").split(/\s+/).filter(Boolean).join(" ").toLowerCase();
+}
+
+function defaultTake(reading) {
+  return reading.takes.find((t) => t.take === reading.chosen) ?? reading.takes[0];
+}
+
+function pickTake(reading) {
+  if (!reading) return null;
+  const mine = voice ? reading.takes.filter((t) => readerKey(t.reader) === readerKey(voice)) : [];
+  return mine.find((t) => t.take === reading.chosen) ?? mine[0] ?? defaultTake(reading);
+}
+
+// "?reader=…" for links that should play the listener's preferred voice.
+function voiceQuery(sep = "?") {
+  return voice ? `${sep}reader=${encodeURIComponent(voice)}` : "";
+}
+
+function takeUrl(scope, id, key, take) {
+  return `/api/${scope}/${id}/audio/${key}/${take.take}`;
 }
 
 // How many of a printing's readings are covered: each face's card text (all its
@@ -537,19 +567,20 @@ function renderCardText(card, face, i) {
   );
 }
 
-// Plays what the whole-card link plays: the pieces joined, or a one-take reading.
-// The ?v= changes whenever any reading it could use is re-recorded, so the
-// player fetches the new audio instead of reusing what it loaded before.
+// Plays what the whole-card link plays: the pieces joined (in one voice where
+// possible), or a one-take reading. The ?v= changes whenever a take is added,
+// deleted or chosen, so the player fetches the new audio instead of reusing
+// what it loaded before.
 function wholeCardPlayer(card, face, i, fr) {
   const stamps = [...Object.values(fr.pieces), fr.ownWhole, fr.sharedWhole]
-    .map((r) => r?.recorded_at ?? "").join("|");
+    .map((r) => (r ? `${r.chosen}:${r.takes.map((t) => t.take).join(",")}` : "")).join("|");
   return el("div", { class: "whole-player" },
     el("span", { class: "whole-label" }, "Whole card"),
     el("audio", {
       controls: true,
       preload: "metadata",
       "aria-label": `Whole card: ${face.printed_name ?? face.name}`,
-      src: `/api/printing/${card.id}/play/${i}-text?v=${hashString(stamps)}`,
+      src: `/api/printing/${card.id}/play/${i}-text?v=${hashString(stamps)}${voiceQuery("&")}`,
     }),
   );
 }
@@ -660,14 +691,17 @@ function sharedAudience() {
 }
 
 // Stable link to whatever this printing plays for a slot (the server picks the
-// printing's own reading or the shared one), for sharing and embedding.
+// printing's own reading or the shared one), for sharing and embedding. It
+// carries the preferred voice, if one is set.
 function playLink(card, key) {
   return el("a", {
     class: "play-link",
-    href: `/api/printing/${card.id}/play/${key}`,
+    href: `/api/printing/${card.id}/play/${key}${voiceQuery()}`,
     target: "_blank",
     rel: "noopener",
-    title: "Direct link to this printing's audio, for sharing or embedding",
+    title: voice
+      ? `Direct link to this printing's audio, preferring ${voice}'s takes, for sharing or embedding`
+      : "Direct link to this printing's audio, for sharing or embedding",
   }, "🔗 Link");
 }
 
@@ -723,11 +757,13 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
   editable = editable && canEdit();
   const slotId = `${scope}-${id}-${key}`;
   const isRec = recording?.slotId === slotId;
-  const stale = checkStale && reading?.text != null && !sameText(reading.text, text);
-  const credit = reading && [
-    reading.reader && `Read by ${reading.reader}`,
-    reading.license,
-    reading.recorded_at?.slice(0, 10),
+  const take = pickTake(reading);  // what this page plays for the slot
+  const stale = checkStale && take?.text != null && !sameText(take.text, text);
+  const credit = take && [
+    take.reader && `Read by ${take.reader}`,
+    take.license,
+    take.recorded_at?.slice(0, 10),
+    reading.takes.length > 1 ? `1 of ${reading.takes.length} takes` : null,
   ].filter(Boolean).join(" · ");
 
   let script;
@@ -743,7 +779,7 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
     script = el("pre", { class: flavor ? "script flavor" : "script" }, text || "(This printing has no text here.)");
   }
   const getText = () => (editable ? script.value : text);
-  const slot = { slotId, scope, id, key, label, getText, exists: !!reading, caution };
+  const slot = { slotId, scope, id, key, label, getText, reading, caution };
 
   return el("div", { class: compact ? "slot compact" : "slot" },
     el("div", { class: "slot-head" },
@@ -754,14 +790,15 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
     note ? el("p", { class: "warn edit-only" }, `⚠ ${note}`) : null,
     script,
     stale ? el("p", { class: "warn" }, "⚠ The text has changed since this was recorded. It was recorded from:") : null,
-    stale ? el("pre", { class: "script old" }, reading.text) : null,
-    reading ? el("audio", {
+    stale ? el("pre", { class: "script old" }, take.text) : null,
+    take ? el("audio", {
       controls: true,
       preload: "metadata",
       "aria-label": `${label}: recording`,
-      src: `/api/${scope}/${id}/audio/${key}?v=${encodeURIComponent(reading.recorded_at ?? Date.now())}`,
+      src: takeUrl(scope, id, key, take),
     }) : null,
     credit ? el("p", { class: "credit muted" }, credit) : null,
+    reading && (reading.takes.length > 1 || canEdit()) ? renderTakes(slot, take) : null,
     el("div", { class: "row edit-only" },
       el("button", {
         type: "button",
@@ -769,14 +806,42 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
         "data-rec": slotId,
         "aria-pressed": isRec ? "true" : "false",
         onclick: guard(() => toggleRecording(slot)),
-      }, isRec ? "■ Stop" : reading ? "● Re-record" : "● Record"),
+      }, isRec ? "■ Stop" : reading ? "● Record another take" : "● Record"),
       el("label", { class: "btn", for: `file-${slotId}` }, "Upload…"),
       el("input", {
         id: `file-${slotId}`, type: "file", accept: "audio/*", hidden: true,
         onchange: guard((e) => onFileChosen(e, slot)),
       }),
-      reading ? el("button", { type: "button", class: "danger", onclick: guard(() => deleteReading(slot)) }, "Delete") : null,
     ),
+  );
+}
+
+// Every take of a slot: who read it, when, and which one plays. With the
+// password, any take can be made the one that plays, or deleted.
+function renderTakes(slot, playing) {
+  const { reading } = slot;
+  const def = defaultTake(reading);
+  const n = reading.takes.length;
+  return el("details", {
+    class: "takes",
+    open: openTakes.has(slot.slotId),
+    ontoggle: (e) => (e.target.open ? openTakes.add(slot.slotId) : openTakes.delete(slot.slotId)),
+  },
+    el("summary", {}, n === 1 ? "1 take" : `${n} takes`),
+    el("ol", {}, ...reading.takes.map((t) => el("li", { class: t === playing ? "take playing" : "take" },
+      el("div", { class: "take-head" },
+        el("span", {}, [t.reader || "Unnamed reader", t.recorded_at?.slice(0, 10), t.license].filter(Boolean).join(" · ")),
+        t === def ? el("span", { class: "badge" }, reading.chosen ? "Chosen" : n > 1 ? "Newest, plays" : "Plays") : null,
+        t === playing && t !== def ? el("span", { class: "badge" }, "Your preferred voice") : null,
+      ),
+      el("audio", { controls: true, preload: "none", "aria-label": `Take by ${t.reader || "unnamed reader"}`, src: takeUrl(slot.scope, slot.id, slot.key, t) }),
+      el("div", { class: "row edit-only" },
+        t.take === reading.chosen
+          ? el("button", { type: "button", class: "small", onclick: guard(() => chooseTake(slot, null)) }, "Let the newest play")
+          : n > 1 ? el("button", { type: "button", class: "small", onclick: guard(() => chooseTake(slot, t)) }, "Use this one") : null,
+        el("button", { type: "button", class: "small danger", onclick: guard(() => deleteTake(slot, t)) }, "Delete"),
+      ),
+    ))),
   );
 }
 
@@ -788,11 +853,10 @@ function sharedBy(slot) {
     ? "every printing with this flavor text"
     : "every printing of this card";
 }
-function confirmReplace(slot) {
-  if (slot.caution && !confirm(slot.caution)) return false;
-  if (!slot.exists) return true;
-  const shared = slot.scope !== "printing" ? ` It's shared by ${sharedBy(slot)}.` : "";
-  return confirm(`Replace the existing reading (${slot.label.toLowerCase()})?${shared}`);
+// New recordings add a take (nothing is replaced), so the only thing to confirm is
+// a slot's caution, if it has one.
+function confirmCaution(slot) {
+  return !slot.caution || confirm(slot.caution);
 }
 
 async function uploadReading(slot, blob, filename, text) {
@@ -801,12 +865,25 @@ async function uploadReading(slot, blob, filename, text) {
   form.append("text", text);
   form.append("reader", $("reader").value.trim());
   form.append("license", $("license").value.trim());
-  say("Saving reading…");
+  say("Saving take…");
   await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}`, { method: "PUT", body: form });
   drafts.delete(slot.slotId);
-  say("Reading saved.");
+  if (slot.reading) openTakes.add(slot.slotId);  // show where the new take landed
+  say(slot.reading?.chosen
+    ? "Take saved. The chosen take still plays; use “Use this one” to switch."
+    : "Take saved.");
   if (current) await refreshStatus();
   refreshLists();
+}
+
+async function chooseTake(slot, take) {
+  await api(`/api/${slot.scope}/${slot.id}/choose/${slot.key}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ take: take?.take ?? null, by: $("reader").value.trim() }),
+  });
+  say(take ? `${take.reader ? `${take.reader}'s` : "That"} take now plays.` : "The newest take now plays.");
+  await refreshStatus();
 }
 
 async function onFileChosen(e, slot) {
@@ -818,7 +895,7 @@ async function onFileChosen(e, slot) {
     say(`Unsupported file type .${ext}. Use one of: ${AUDIO_EXTS.join(", ")}`, true);
     return;
   }
-  if (!confirmReplace(slot)) return;
+  if (!confirmCaution(slot)) return;
   await uploadReading(slot, file, file.name, slot.getText());
 }
 
@@ -828,7 +905,7 @@ async function toggleRecording(slot) {
     say("Stop the current recording first.", true);
     return;
   }
-  if (!confirmReplace(slot)) return;
+  if (!confirmCaution(slot)) return;
 
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   const type = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus"]
@@ -866,11 +943,14 @@ function setRecordButton(slotId, on) {
   btn.setAttribute("aria-pressed", on ? "true" : "false");
 }
 
-async function deleteReading(slot) {
-  const shared = slot.scope !== "printing" ? ` It's shared by ${sharedBy(slot)}.` : "";
-  if (!confirm(`Delete this reading (${slot.label.toLowerCase()})?${shared}`)) return;
-  await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}`, { method: "DELETE" });
-  say("Reading deleted.");
+async function deleteTake(slot, take) {
+  const who = take.reader ? `${take.reader}'s take` : "this take";
+  const when = take.recorded_at ? ` from ${take.recorded_at.slice(0, 10)}` : "";
+  const last = slot.reading.takes.length === 1;
+  const shared = last && slot.scope !== "printing" ? ` It's the only take, shared by ${sharedBy(slot)}.` : "";
+  if (!confirm(`Delete ${who}${when} (${slot.label.toLowerCase()})?${shared}`)) return;
+  await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}/${take.take}`, { method: "DELETE" });
+  say("Take deleted.");
   await refreshStatus();
   refreshLists();
 }
@@ -1019,7 +1099,25 @@ async function loadLibrary() {
 
 function refreshLists() {
   guard(loadLibrary)();
+  guard(loadReaders)();
   if (current) loadPrints(current).catch(() => {});
+}
+
+// --- preferred voice -------------------------------------------------------------------------
+
+// Everyone who has recorded a take, for the Preferred voice menu. A remembered
+// voice stays listed even if their takes are gone, so the choice isn't lost.
+async function loadReaders() {
+  const readers = await api("/api/readers");
+  const names = readers.map((r) => r.reader);
+  if (voice && !names.some((n) => readerKey(n) === readerKey(voice))) readers.push({ reader: voice, takes: 0 });
+  $("voice").replaceChildren(
+    el("option", { value: "" }, "Chosen takes"),
+    ...readers.map((r) => el("option", {
+      value: r.reader,
+      selected: readerKey(r.reader) === readerKey(voice),
+    }, `${r.reader} (${r.takes} take${r.takes === 1 ? "" : "s"})`)),
+  );
 }
 
 // --- wiring ----------------------------------------------------------------------------------
@@ -1051,6 +1149,13 @@ $("lock").addEventListener("click", () => {
   if (recording) stopRecording();
   lock();
   say("Editing locked.");
+});
+
+$("voice").addEventListener("change", () => {
+  voice = $("voice").value;
+  if (voice) localStorage.setItem("voice", voice);
+  else localStorage.removeItem("voice");
+  if (current && printingStatus) renderFaces();
 });
 
 for (const field of ["reader", "license"]) {
@@ -1108,5 +1213,6 @@ window.addEventListener("beforeunload", (e) => {
 
 guard(loadSettings)();
 guard(loadLibrary)();
+guard(loadReaders)();
 const initial = location.hash.slice(1).match(UUID_EXACT);
 if (initial) guard(async () => show(await resolve({ id: initial[0].toLowerCase() })))();

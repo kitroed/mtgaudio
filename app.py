@@ -2,28 +2,37 @@
 
 A card's text is recorded in pieces: name, mana cost, type line, rules text,
 and power/toughness, loyalty or defense. Flavor text is recorded separately.
-Three scopes:
+Three scopes, each holding "slots" (one per thing to read):
 
     data/oracle/a/b/<oracle_id>/      shared by every printing of a card
-        0-name.mp3                    name (English)
-        0-name.json                   what was read, who read it, license, when
-        0-rules.mp3                   rules text in current Oracle wording
-        1-name.mp3, 1-rules.mp3       second face, for multi-face cards
-        flavor-3f9a1c2b7d04.mp3       a flavor text, shared by every printing
+        0-name/                       name (English)
+        0-rules/                      rules text in current Oracle wording
+        1-name/, 1-rules/             second face, for multi-face cards
+        flavor-3f9a1c2b7d04/          a flavor text, shared by every printing
                                       that has it (key = hash of the text)
-        0-text.mp3                    the whole card in one take (older readings)
+        0-text/                       the whole card in one take (older readings)
 
     data/printings/c/d/<scryfall_id>/ one printing (set + number + language)
-        0-name.mp3, 0-rules.mp3       optional: this printing's own wording
+        0-name/, 0-rules/             optional: this printing's own wording
                                       (other languages, older wordings)
-        0-flavor.mp3                  optional: this printing's own flavor reading
-        0-text.mp3                    optional: the whole card in one take
+        0-flavor/                     optional: this printing's own flavor reading
+        0-text/                       optional: the whole card in one take
         notes.md                      optional free-form notes
 
-    data/phrases/<lang>/<kind>/3f/<kind>-3f9a1c2b7d04.mp3
+    data/phrases/<lang>/<kind>/3f/<kind>-3f9a1c2b7d04/
                                       mana cost, type line, P/T, loyalty or defense,
                                       shared by every card with that exact text in
                                       that language (key = kind + hash of the text)
+
+Each slot folder holds takes, possibly by different readers:
+
+        20261130-201512-a1b2.mp3      a take (ID = UTC time recorded + random suffix)
+        20261130-201512-a1b2.json     what was read, who read it, license, when
+        20261130-201512-a1b2.source.webm   the upload, before conversion to MP3
+        chosen.json                   optional: {"take": ID}, the take that plays
+
+A slot plays its chosen take, else its newest. A listener can prefer a reader
+(?reader=Name on play and audio links): their take wins wherever they recorded one.
 
 Card-scope keys are "<face>-<slot>": face is the index into Scryfall's
 card_faces (0 for single-faced cards). Hashed keys (flavor and phrases) come
@@ -33,7 +42,8 @@ Resolving what to play for face i of a printing (face_refs):
     each piece = printing "<i>-<piece>", else oracle "<i>-<piece>" (English only);
                  phrases: phrase "<kind>-<hash>" in the printing's language
     flavor     = printing "<i>-flavor", else oracle "flavor-<hash>"
-    whole card = printing "<i>-text", else oracle "<i>-text"
+    whole card = the pieces joined (in one voice where possible; see one_voice),
+                 else printing "<i>-text", else oracle "<i>-text"
 """
 
 import hashlib
@@ -41,6 +51,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -48,6 +59,7 @@ import tempfile
 import unicodedata
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -87,6 +99,8 @@ KEY_HINTS = {
 }
 HASHED_KEY_RE = re.compile(r"([a-z]+)-([0-9a-f]{12})")  # key derived from the text read
 LANG_RE = re.compile(r"[a-z]{2,3}")  # Scryfall language codes: en, ja, zhs, …
+TAKE_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}")  # 20261130-201512-a1b2
+CHOSEN = "chosen.json"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 AUDIO_TYPES = {
     ".mp3": "audio/mpeg",
@@ -101,7 +115,7 @@ AUDIO_TYPES = {
 META_LIMITS = {"text": 20_000, "reader": 200, "license": 100}
 
 # Readings are converted to MP3 so links and embeds play everywhere (webm and
-# ogg don't, on some devices). The upload is kept as <key>.source.<ext> so it can
+# ogg don't, on some devices). The upload is kept as <take>.source.<ext> so it can
 # be re-encoded later. Without ffmpeg (e.g. running locally), uploads are stored
 # as they are.
 FFMPEG = shutil.which("ffmpeg")
@@ -193,26 +207,82 @@ def read_meta(path: Path) -> dict:
         return {}
 
 
-def reading_info(audio: Path) -> dict:
-    meta = read_meta(audio.with_name(f"{audio.stem}.json"))
-    return {
-        "audio": audio.name,
-        "text": meta.get("text"),
-        "reader": meta.get("reader"),
-        "license": meta.get("license"),
-        "recorded_at": meta.get("recorded_at"),
-    }
+def reader_key(name: str) -> str:
+    """How reader names are matched: case and spacing don't matter."""
+    return " ".join(name.split()).casefold()
+
+
+@dataclass(frozen=True)
+class Take:
+    """One recording in a slot."""
+    id: str
+    path: Path  # the audio
+    meta: dict
+
+    @property
+    def reader(self) -> str:
+        return reader_key(self.meta.get("reader") or "")
+
+    def info(self) -> dict:
+        return {
+            "take": self.id,
+            "audio": self.path.name,
+            "text": self.meta.get("text"),
+            "reader": self.meta.get("reader"),
+            "license": self.meta.get("license"),
+            "recorded_at": self.meta.get("recorded_at"),
+        }
+
+
+@dataclass(frozen=True)
+class Slot:
+    """The takes recorded for one thing to read, and which one plays."""
+    takes: tuple[Take, ...]  # newest first, never empty
+    chosen: str | None       # a take ID in takes, or None
+
+    def default(self) -> Take:
+        """What plays for listeners without a preferred reader: chosen, else newest."""
+        return next((t for t in self.takes if t.id == self.chosen), self.takes[0])
+
+    def by(self, reader: str) -> Take | None:
+        """This reader's take (reader_key form): the chosen one if it's theirs, else their newest."""
+        mine = [t for t in self.takes if reader and t.reader == reader]
+        return next((t for t in mine if t.id == self.chosen), mine[0] if mine else None)
+
+    def pick(self, reader: str = "") -> Take:
+        return self.by(reader) or self.default()
+
+    def info(self) -> dict:
+        """The default take's details at the top level, plus every take."""
+        return {**self.default().info(), "chosen": self.chosen, "takes": [t.info() for t in self.takes]}
+
+
+def slot_dir(scope: str, sid: str, key: str) -> Path:
+    return reading_dir(scope, sid, key) / key
+
+
+def load_slot(folder: Path) -> Slot | None:
+    """A slot's takes, or None when it has none."""
+    takes: dict[str, Take] = {}
+    if folder.is_dir():
+        for path in sorted(folder.iterdir()):
+            if path.suffix in AUDIO_TYPES and TAKE_RE.fullmatch(path.stem) and path.stem not in takes:
+                takes[path.stem] = Take(path.stem, path, read_meta(folder / f"{path.stem}.json"))
+    if not takes:
+        return None
+    chosen = read_meta(folder / CHOSEN).get("take")
+    return Slot(tuple(sorted(takes.values(), key=lambda t: t.id, reverse=True)),
+                chosen if chosen in takes else None)
 
 
 def status(scope: str, sid: str) -> dict:
-    """Every reading in a card's folder (printing or oracle scope)."""
+    """Every slot with takes in a card's folder (printing or oracle scope)."""
     folder = scope_dir(scope, sid)
     readings = {}
     if folder.is_dir():
-        for audio in sorted(folder.iterdir()):
-            key = audio.stem
-            if audio.suffix in AUDIO_TYPES and KEY_RES[scope].fullmatch(key) and key not in readings:
-                readings[key] = reading_info(audio)
+        for path in sorted(folder.iterdir()):
+            if path.is_dir() and KEY_RES[scope].fullmatch(path.name) and (slot := load_slot(path)):
+                readings[path.name] = slot.info()
     return {"scope": scope, "id": sid, "notes": (folder / "notes.md").is_file(), "readings": readings}
 
 
@@ -224,11 +294,11 @@ def scope_status(scope: str, sid: str, key: str) -> dict:
 
 
 def phrase_status(lang: str, keys: list[str]) -> dict:
-    """The recorded ones among some phrase readings: {key: reading}."""
+    """The recorded ones among some phrase slots: {key: slot info}."""
     found = {}
     for key in keys:
-        if audio := audio_files(reading_dir("phrase", lang, key), key):
-            found[key] = reading_info(audio[0])
+        if slot := load_slot(slot_dir("phrase", lang, key)):
+            found[key] = slot.info()
     return found
 
 
@@ -280,12 +350,26 @@ def store_audio(folder: Path, key: str, data: bytes, ext: str) -> None:
 
 
 def prune(folder: Path) -> None:
-    """Remove a reading folder, and its empty shard folders, once nothing is left."""
-    for path in (folder, folder.parent, folder.parent.parent):
+    """Remove an empty folder, and the empty folders above it, up to its scope's folder."""
+    path = folder
+    while path.parent != DATA and DATA in path.parents:
         try:
             path.rmdir()
         except OSError:
             return
+        path = path.parent
+
+
+def new_take_id(when: datetime) -> str:
+    return when.astimezone(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
+
+
+def reader_param() -> str:
+    """The listener's preferred reader (?reader=), in reader_key form."""
+    reader = request.args.get("reader", "")
+    if len(reader) > META_LIMITS["reader"]:
+        abort(400, description="reader is too long")
+    return reader_key(reader)
 
 
 def form_field(name: str) -> str:
@@ -410,35 +494,70 @@ def library():
             s = status(scope, folder.name)
             if not s["readings"] and not s["notes"]:
                 continue
-            files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")]
+            files = [p for p in folder.rglob("*") if p.is_file() and not p.name.startswith(".")]
             s["updated"] = max(p.stat().st_mtime for p in files)
             items.append(s)
     items.sort(key=lambda i: i["updated"], reverse=True)
     return items
 
 
+@app.get("/api/readers")
+def readers():
+    """Everyone who has recorded a take, most takes first: [{"reader": name, "takes": n}]."""
+    counts: dict[str, list] = {}  # reader_key -> [display name, count]
+    for dirname in SCOPE_DIRS.values():
+        for meta_path in (DATA / dirname).rglob("*.json"):
+            if not TAKE_RE.fullmatch(meta_path.stem):
+                continue
+            name = " ".join((read_meta(meta_path).get("reader") or "").split())
+            if name:
+                counts.setdefault(reader_key(name), [name, 0])[1] += 1
+    ranked = sorted(counts.values(), key=lambda c: (-c[1], c[0].casefold()))
+    return [{"reader": name, "takes": n} for name, n in ranked]
+
+
 # --- readings ----------------------------------------------------------------
+
+def send_take(take: Take):
+    # conditional=True gives Range requests, so players can seek (and Safari plays).
+    return send_from_directory(take.path.parent, take.path.name,
+                               mimetype=AUDIO_TYPES[take.path.suffix], conditional=True, max_age=0)
+
+
+def valid_take(take: str) -> str:
+    if not TAKE_RE.fullmatch(take):
+        abort(400, description="take must look like 20261130-201512-a1b2")
+    return take
+
 
 @app.get(f"/api/{SCOPE}/<sid>/audio/<key>")
 def get_audio(scope, sid, key):
+    """The take a slot plays: ?reader='s if they recorded one, else chosen, else newest."""
     sid, key = valid_sid(scope, sid), valid_key(scope, key)
-    found = audio_files(reading_dir(scope, sid, key), key)
-    if not found:
+    slot = load_slot(slot_dir(scope, sid, key))
+    if not slot:
         abort(404, description="no reading recorded")
-    path = found[0]
-    # conditional=True gives Range requests, so players can seek (and Safari plays).
-    return send_from_directory(
-        path.parent, path.name,
-        mimetype=AUDIO_TYPES[path.suffix], conditional=True, max_age=0,
-    )
+    return send_take(slot.pick(reader_param()))
+
+
+@app.get(f"/api/{SCOPE}/<sid>/audio/<key>/<take>")
+def get_take(scope, sid, key, take):
+    sid, key, take = valid_sid(scope, sid), valid_key(scope, key), valid_take(take)
+    slot = load_slot(slot_dir(scope, sid, key))
+    found = next((t for t in slot.takes if t.id == take), None) if slot else None
+    if not found:
+        abort(404, description="no such take")
+    return send_take(found)
 
 
 @app.put(f"/api/{SCOPE}/<sid>/audio/<key>")
 def put_audio(scope, sid, key):
     """Multipart form: audio (file), text (what was read), reader, license.
 
-    Replaces any existing reading for this key. Hashed keys (shared flavor and
+    Adds a take to the slot; earlier takes are kept. It plays once it's the
+    newest, unless another take is chosen. Hashed keys (shared flavor and
     phrases) must match the text: they're how other cards find the reading.
+    Returns the scope's status, plus "take": the new take's ID.
     """
     sid, key = valid_sid(scope, sid), valid_key(scope, key)
     upload = request.files.get("audio")
@@ -450,27 +569,68 @@ def put_audio(scope, sid, key):
     data = upload.read()
     if not data:
         abort(400, description="audio file is empty")
+    now = datetime.now(timezone.utc)
     meta = {
         # Browsers send multipart text fields with CRLF line endings; store plain \n
         # so the text matches Scryfall's and the page's change check.
         "text": normalize_newlines(form_field("text")),
-        "reader": form_field("reader").strip(),
+        "reader": " ".join(form_field("reader").split()),
         "license": form_field("license").strip() or DEFAULT_LICENSE,
-        "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "recorded_at": now.isoformat(timespec="seconds"),
     }
 
     if (m := HASHED_KEY_RE.fullmatch(key)) and text_key(m[1], meta["text"]) != key:
         abort(400, description="the text doesn't match this reading's key")
 
-    folder = reading_dir(scope, sid, key)
+    folder, take = slot_dir(scope, sid, key), new_take_id(now)
     try:
-        store_audio(folder, key, data, ext)
+        store_audio(folder, take, data, ext)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         stderr = getattr(e, "stderr", b"") or b""
         app.logger.warning("ffmpeg failed for %s/%s/%s: %s", scope, sid, key, stderr.decode(errors="replace")[-500:])
         prune(folder)
         abort(400, description="couldn't read that audio file")
-    atomic_write(folder / f"{key}.json", json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
+    atomic_write(folder / f"{take}.json", json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
+    return {**scope_status(scope, sid, key), "take": take}
+
+
+@app.put(f"/api/{SCOPE}/<sid>/choose/<key>")
+def choose_take(scope, sid, key):
+    """JSON body {"take": ID, "by": name}: the take that plays for this slot.
+
+    {"take": null} clears the choice, so the newest take plays.
+    """
+    sid, key = valid_sid(scope, sid), valid_key(scope, key)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not (body.get("take") is None or isinstance(body.get("take"), str)):
+        abort(400, description='expected {"take": "<take id>"} or {"take": null}')
+    folder = slot_dir(scope, sid, key)
+    slot = load_slot(folder)
+    if not slot:
+        abort(404, description="no reading recorded")
+    if body["take"] is None:
+        (folder / CHOSEN).unlink(missing_ok=True)
+    else:
+        take = valid_take(body["take"])
+        if not any(t.id == take for t in slot.takes):
+            abort(404, description="no such take")
+        by = body.get("by") if isinstance(body.get("by"), str) else ""
+        chosen = {"take": take, "by": " ".join(by.split())[:META_LIMITS["reader"]],
+                  "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        atomic_write(folder / CHOSEN, json.dumps(chosen, ensure_ascii=False, indent=2).encode("utf-8"))
+    return scope_status(scope, sid, key)
+
+
+@app.delete(f"/api/{SCOPE}/<sid>/audio/<key>/<take>")
+def delete_take(scope, sid, key, take):
+    sid, key, take = valid_sid(scope, sid), valid_key(scope, key), valid_take(take)
+    folder = slot_dir(scope, sid, key)
+    for path in audio_files(folder, take) + source_files(folder, take):
+        path.unlink(missing_ok=True)
+    (folder / f"{take}.json").unlink(missing_ok=True)
+    if read_meta(folder / CHOSEN).get("take") == take or not load_slot(folder):
+        (folder / CHOSEN).unlink(missing_ok=True)
+    prune(folder)
     return scope_status(scope, sid, key)
 
 
@@ -559,11 +719,11 @@ def face_refs(card: dict) -> list[dict]:
     return out
 
 
-def find_reading(refs: list[Ref]) -> tuple[Ref, Path] | None:
-    """The first of these readings that's recorded, and its audio file."""
+def find_slot(refs: list[Ref]) -> tuple[Ref, Slot] | None:
+    """The first of these slots that has takes."""
     for ref in refs:
-        if found := audio_files(reading_dir(*ref), ref[2]):
-            return ref, found[0]
+        if slot := load_slot(slot_dir(*ref)):
+            return ref, slot
     return None
 
 
@@ -580,8 +740,8 @@ def printing_refs(sid: str) -> tuple[dict, ...]:
 PLAY_KEY_RE = re.compile(rf"([0-9])-(text|flavor|{'|'.join(PIECES)})")
 
 # Whole-card audio joined from the pieces, cached by what went into it. The name
-# changes whenever a piece is re-recorded, so the files never change and can be
-# cached forever; old ones are just left behind (data/cache is safe to delete).
+# changes whenever a different take goes into it, so the files never change and
+# can be cached forever; old ones are just left behind (data/cache is safe to delete).
 JOINED = DATA / "cache" / "joined"
 JOINED_RE = re.compile(r"[0-9a-f]{24}")
 JOIN_GAP = 0.4  # seconds of silence between pieces
@@ -613,26 +773,45 @@ def joined_audio(paths: list[Path]) -> str:
     return digest
 
 
-def whole_card(refs: dict) -> tuple[str, str | Ref] | None:
-    """What a face's whole-card link plays: ("joined", id) or ("reading", ref).
+def one_voice(slots: dict[str, Slot], reader: str = "") -> list[Take]:
+    """A take for each piece, all by one reader when someone has recorded every piece.
 
-    The pieces, joined, once every piece is recorded. Until then, a whole-card
-    reading in one take: the printing's own, else the Oracle card's. A printing's
-    own whole-card reading also wins over complete pieces whose rules text is the
-    shared Oracle one, since it's in the printing's own wording.
+    Tries the preferred reader first, then whoever reads the rules text that
+    plays, then the readers of the other pieces that play, then anyone. If no one
+    has read every piece, each piece plays its own pick (mixed voices).
     """
-    own, shared = find_reading(refs["whole"][:1]), find_reading(refs["whole"][1:])
-    hits = {piece: find_reading(cands) for piece, cands in refs["pieces"]}
+    order = [reader]
+    if "rules" in slots:
+        order.append(slots["rules"].default().reader)
+    order += [s.default().reader for s in slots.values()]
+    order += sorted({t.reader for s in slots.values() for t in s.takes})
+    for voice in dict.fromkeys(order):  # unique, in order
+        if voice and all(s.by(voice) for s in slots.values()):
+            return [s.by(voice) for s in slots.values()]
+    return [s.pick(reader) for s in slots.values()]
+
+
+def whole_card(refs: dict, reader: str = "") -> tuple[str, str] | tuple[str, Ref, Take] | None:
+    """What a face's whole-card link plays: ("joined", id) or ("take", ref, take).
+
+    The pieces, joined (see one_voice), once every piece is recorded. Until then,
+    a whole-card reading in one take: the printing's own, else the Oracle card's.
+    A printing's own whole-card reading also wins over complete pieces whose rules
+    text is the shared Oracle one, since it's in the printing's own wording.
+    """
+    own, shared = find_slot(refs["whole"][:1]), find_slot(refs["whole"][1:])
+    hits = {piece: find_slot(cands) for piece, cands in refs["pieces"]}
     complete = FFMPEG and hits and all(hits.values())
     rules_own = hits.get("rules") is None or hits["rules"][0][0] == "printing"
     if complete and (rules_own or not own):
+        takes = one_voice({piece: hit[1] for piece, hit in hits.items()}, reader)
         try:
-            return "joined", joined_audio([hit[1] for hit in hits.values()])
+            return "joined", joined_audio([t.path for t in takes])
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
             stderr = getattr(e, "stderr", b"") or b""
             app.logger.warning("joining pieces failed: %s %s", e, stderr.decode(errors="replace")[-500:])
     hit = own or shared
-    return ("reading", hit[0]) if hit else None
+    return ("take", hit[0], hit[1].pick(reader)) if hit else None
 
 
 @app.get("/api/joined/<digest>")
@@ -642,20 +821,28 @@ def get_joined(digest):
     return send_from_directory(JOINED, f"{digest}.mp3", mimetype="audio/mpeg", conditional=True, max_age=31536000)
 
 
+def take_redirect(ref: Ref, take: Take):
+    scope, rid, rkey = ref
+    return redirect(url_for("get_take", scope=scope, sid=rid, key=rkey, take=take.id))
+
+
 @app.get("/api/printing/<sid>/play/<key>")
 def play(sid, key):
     """Redirect to the audio a printing actually plays, for linking and embedding.
 
     key is "<face>-<slot>": "text" for the whole card (see whole_card), "flavor",
     or one piece ("name", "cost", "type", "rules", "pt", "loyalty", "defense").
-    The printing's own reading wins; otherwise the shared one.
+    The printing's own reading wins; otherwise the shared one. Within a slot,
+    ?reader=<name> prefers that reader's take; otherwise the chosen, else newest.
     """
-    sid = valid_id(sid)
+    sid, reader = valid_id(sid), reader_param()
     if not (m := PLAY_KEY_RE.fullmatch(key)):
         abort(400, description=f'play key must look like "0-text", "0-flavor" or "0-<{"|".join(PIECES)}>"')
     face, slot = int(m[1]), m[2]
-    if slot != "text" and KEY_RES["printing"].fullmatch(key) and audio_files(scope_dir("printing", sid), key):
-        return redirect(url_for("get_audio", scope="printing", sid=sid, key=key))  # no Scryfall needed
+    if slot != "text" and KEY_RES["printing"].fullmatch(key):
+        own = ("printing", sid, key)
+        if hit := find_slot([own]):
+            return take_redirect(own, hit[1].pick(reader))  # no Scryfall needed
     try:
         refs = printing_refs(sid)
     except urllib.error.HTTPError as e:
@@ -667,16 +854,15 @@ def play(sid, key):
     if face >= len(refs):
         abort(404, description="the printing has no such face")
     if slot == "text":
-        result = whole_card(refs[face])
+        result = whole_card(refs[face], reader)
         if result and result[0] == "joined":
             return redirect(url_for("get_joined", digest=result[1]))
-        hit = (result[1], None) if result else None
+        if result:
+            return take_redirect(result[1], result[2])
     else:
         candidates = {"flavor": refs[face]["flavor"], **dict(refs[face]["pieces"])}
-        hit = find_reading(candidates.get(slot, []))
-    if hit:
-        scope, rid, rkey = hit[0]
-        return redirect(url_for("get_audio", scope=scope, sid=rid, key=rkey))
+        if hit := find_slot(candidates.get(slot, [])):
+            return take_redirect(hit[0], hit[1].pick(reader))
     abort(404, description="no reading recorded")
 
 
@@ -739,84 +925,114 @@ def get_printed(sid):
     return {"faces": faces}, {"Cache-Control": "public, max-age=86400"}
 
 
-@app.delete(f"/api/{SCOPE}/<sid>/audio/<key>")
-def delete_audio(scope, sid, key):
-    sid, key = valid_sid(scope, sid), valid_key(scope, key)
-    folder = reading_dir(scope, sid, key)
-    for path in audio_files(folder, key) + source_files(folder, key):
-        path.unlink(missing_ok=True)
-    (folder / f"{key}.json").unlink(missing_ok=True)
-    prune(folder)
-    return scope_status(scope, sid, key)
+def take_files(folder: Path, take: str) -> list[Path]:
+    """A take's audio, source and details files."""
+    return audio_files(folder, take) + source_files(folder, take) + [p for p in [folder / f"{take}.json"] if p.is_file()]
+
+
+def slot_folders(scope: str):
+    """Every slot folder in a scope. Card and phrase slots are both four levels down."""
+    for folder in sorted((DATA / SCOPE_DIRS[scope]).glob("*/*/*/*")):
+        if folder.is_dir() and KEY_RES[scope].fullmatch(folder.name):
+            yield folder
+
+
+@app.cli.command("migrate-takes")
+@click.option("--dry-run", is_flag=True, help="Only say what would move.")
+def migrate_takes(dry_run):
+    """Move readings saved before takes (<key>.mp3 next to the card's other
+    readings) into their slot folders (<key>/<take>.mp3). Safe to run again.
+
+    Run in the container: docker exec mtg_audio flask --app app migrate-takes
+    """
+    moved = 0
+    for scope, dirname in SCOPE_DIRS.items():
+        for audio in sorted((DATA / dirname).glob("*/*/*/*")):
+            key = audio.stem
+            if not (audio.is_file() and audio.suffix in AUDIO_TYPES and KEY_RES[scope].fullmatch(key)):
+                continue
+            folder = audio.parent
+            meta = read_meta(folder / f"{key}.json")
+            try:
+                when = datetime.fromisoformat(meta["recorded_at"])
+            except (KeyError, TypeError, ValueError):
+                when = datetime.fromtimestamp(audio.stat().st_mtime, timezone.utc)
+            take = new_take_id(when)
+            print(f"{'would move' if dry_run else 'moved    '} {audio.relative_to(DATA)} -> {key}/{take}{audio.suffix}")
+            moved += 1
+            if dry_run:
+                continue
+            dest = folder / key
+            dest.mkdir(exist_ok=True)
+            for path in take_files(folder, key):
+                os.replace(path, dest / (take + path.name[len(key):]))
+    print(f"{moved} {'to move' if dry_run else 'moved'}")
 
 
 @app.cli.command("transcode")
 def transcode_existing():
-    """Convert existing non-MP3 readings to MP3, keeping the originals as sources.
+    """Convert existing non-MP3 takes to MP3, keeping the originals as sources.
 
     Run in the container: docker exec mtg_audio flask --app app transcode
     """
     if not FFMPEG:
         sys.exit("ffmpeg not found")
     done = failed = 0
-    for scope, dirname in SCOPE_DIRS.items():
-        for folder in sorted((DATA / dirname).glob("*/*/*")):
+    for scope in SCOPE_DIRS:
+        for folder in slot_folders(scope):
             for audio in sorted(folder.iterdir()):
-                if audio.suffix == ".mp3" or audio.suffix not in AUDIO_TYPES or not KEY_RES[scope].fullmatch(audio.stem):
+                if audio.suffix == ".mp3" or audio.suffix not in AUDIO_TYPES or not TAKE_RE.fullmatch(audio.stem):
                     continue
+                where = audio.relative_to(DATA)
                 try:
                     store_audio(folder, audio.stem, audio.read_bytes(), audio.suffix)
                     done += 1
-                    print(f"converted {scope}/{folder.name}/{audio.name}")
+                    print(f"converted {where}")
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                     failed += 1
-                    print(f"FAILED    {scope}/{folder.name}/{audio.name}")
+                    print(f"FAILED    {where}")
     print(f"{done} converted, {failed} failed")
 
 
 @app.cli.command("share-flavor")
 @click.option("--dry-run", is_flag=True, help="Only say what would move.")
 def share_flavor(dry_run):
-    """Move printings' flavor readings to the shared slot for their flavor text.
+    """Move printings' flavor takes to the shared slot for their flavor text.
 
-    For readings made before flavor readings were shared. A reading moves only if
-    it was recorded from the printing's current flavor text and nothing is in the
-    shared slot yet; the rest stay as printing-specific readings.
+    For readings made before flavor readings were shared. A take moves only if it
+    was recorded from the printing's current flavor text; it joins any takes
+    already in the shared slot. The rest stay as printing-specific readings.
     Run in the container: docker exec mtg_audio flask --app app share-flavor
     """
-    for folder in sorted((DATA / "printings").glob("*/*/*")):
-        sid = folder.name
-        keys = sorted(p.stem for p in folder.iterdir()
-                      if p.suffix in AUDIO_TYPES and re.fullmatch(r"[0-9]-flavor", p.stem))
-        if not keys:
+    for folder in list(slot_folders("printing")):
+        if not re.fullmatch(r"[0-9]-flavor", folder.name) or not (slot := load_slot(folder)):
             continue
+        sid, key = folder.parent.name, folder.name
         try:
             refs = printing_refs(sid)
         except (urllib.error.URLError, TimeoutError, ValueError) as e:
             print(f"SKIPPED   {sid}: Scryfall lookup failed ({e})")
             continue
-        for key in keys:
-            face = int(key[0])
-            shared = [r for r in refs[face]["flavor"] if r[0] == "oracle"] if face < len(refs) else []
-            ref = shared[0][1:] if shared else None
-            meta = read_meta(folder / f"{key}.json")
-            where = f"printing {sid} {key}"
-            if not ref:
+        face = int(key[0])
+        shared = [r for r in refs[face]["flavor"] if r[0] == "oracle"] if face < len(refs) else []
+        for take in slot.takes:
+            where = f"printing {sid} {key} take {take.id}"
+            if not shared:
                 print(f"kept      {where}: Scryfall has no flavor text there")
-            elif flavor_key(meta.get("text") or "") != ref[1]:
+            elif flavor_key(take.meta.get("text") or "") != shared[0][2]:
                 print(f"kept      {where}: recorded from different text than the current flavor text")
-            elif audio_files(scope_dir("oracle", ref[0]), ref[1]):
-                print(f"kept      {where}: oracle {ref[0]} already has {ref[1]}")
             else:
-                print(f"{'would move' if dry_run else 'moved    '} {where} -> oracle {ref[0]} {ref[1]}")
+                dest = slot_dir(*shared[0])
+                print(f"{'would move' if dry_run else 'moved    '} {where} -> oracle {shared[0][1]} {shared[0][2]}")
                 if dry_run:
                     continue
-                dest = scope_dir("oracle", ref[0])
                 dest.mkdir(parents=True, exist_ok=True)
-                for path in audio_files(folder, key) + source_files(folder, key) + [folder / f"{key}.json"]:
-                    if path.is_file():
-                        os.replace(path, dest / (ref[1] + path.name[len(key):]))
+                for path in take_files(folder, take.id):
+                    os.replace(path, dest / path.name)
         if not dry_run:
+            remaining = load_slot(folder)
+            if not remaining or not remaining.chosen:  # the chosen take moved
+                (folder / CHOSEN).unlink(missing_ok=True)
             prune(folder)
 
 

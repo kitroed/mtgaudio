@@ -76,7 +76,18 @@ ffmpeg was unavailable), run:
 docker exec mtg_audio flask --app app transcode
 ```
 
-It's safe to run again: readings that are already MP3 are skipped.
+It's safe to run again: takes that are already MP3 are skipped.
+
+Readings saved before takes existed sat next to each other in the card's
+folder (`0-name.mp3`). To move each into its slot's folder as that slot's
+first take (`0-name/<take>.mp3`), run once after upgrading:
+
+```sh
+docker exec mtg_audio flask --app app migrate-takes --dry-run   # show what would move
+docker exec mtg_audio flask --app app migrate-takes
+```
+
+It's safe to run again: only readings still in the old layout move.
 
 To move flavor readings made before flavor readings were shared, run:
 
@@ -85,9 +96,9 @@ docker exec mtg_audio flask --app app share-flavor --dry-run   # show what would
 docker exec mtg_audio flask --app app share-flavor
 ```
 
-A reading moves only if it was recorded from the printing's current flavor
-text and nothing is in the shared slot yet. The rest stay as printing-only
-readings.
+A take moves only if it was recorded from the printing's current flavor
+text. It joins any takes already in the shared slot. The rest stay as
+printing-only takes.
 
 ## Recording
 
@@ -145,6 +156,29 @@ readings.
    It keeps the original file alongside. Running locally without ffmpeg, files
    are stored as uploaded.
 
+### Takes and voices
+
+Recording into a slot that already has a reading adds another **take**;
+nothing is replaced. Several people can read the same slot, and one person
+can try again. Each slot plays one take: the **chosen** one if someone picked
+it, otherwise the newest. Under a slot's player, **N takes** lists every take
+with its reader and date. With the password, **Use this one** makes a take
+the one that plays, **Let the newest play** undoes that, and **Delete**
+removes one take. Recording a new take doesn't change a choice someone has
+made, so a chosen take keeps playing until someone picks another.
+
+The **Whole card** player joins the pieces in one voice when it can: if one
+reader has recorded every piece, all of that reader's takes are used, even
+where another reader's take was chosen. It tries the reader of the rules text
+that plays first. If no single reader has recorded every piece, each piece
+plays its own take, so the voices mix.
+
+**Preferred voice**, at the top of the page, is for listeners and needs no
+password. Pick a reader, and every slot they've recorded plays their take,
+including in the whole card, which then uses their voice wherever they read
+every piece. Slots they haven't recorded play as usual. The browser remembers
+the choice, and the page's **🔗 Link** buttons include it (`?reader=Name`).
+
 Double-faced, split, adventure and similar cards get a block for each face.
 
 Each reading saves the exact text that was read. If the Oracle wording later
@@ -155,8 +189,9 @@ phrase readings don't need the check, because they're found by their text. If
 the text changes, the card just shows as needing a new reading.
 
 Set **Reader credit** and **License** once; the browser remembers them. They're
-stored with every reading you make, because CC BY attribution needs the
-reader's name.
+stored with every take you make, because CC BY attribution needs the reader's
+name. The reader credit is also how takes are grouped into voices, so use the
+same name each time (case and spacing don't matter).
 
 The **Printings** row shows every printing of the card with how many of its
 readings are covered, such as `🎧 1/2` or `✓ 2/2`. Each face's card text
@@ -171,32 +206,37 @@ text to count as covered. The **Library** lists every card with readings
 
 ```
 data/oracle/a/b/<oracle_id>/           shared by every printing
-    0-name.mp3                         name
-    0-name.source.webm                 the original recording, before MP3 conversion
-    0-name.json                        {"text", "reader", "license", "recorded_at"}
-    0-rules.mp3                        rules text, current Oracle wording
-    1-name.mp3, 1-rules.mp3            second face (multi-face cards)
-    flavor-3f9a1c2b7d04.mp3            a flavor text, shared by every printing that has it
-    0-text.mp3                         the whole card in one take (from before pieces)
+    0-name/                            name
+    0-rules/                           rules text, current Oracle wording
+    1-name/, 1-rules/                  second face (multi-face cards)
+    flavor-3f9a1c2b7d04/               a flavor text, shared by every printing that has it
+    0-text/                            the whole card in one take (from before pieces)
 
 data/printings/c/d/<scryfall_id>/      one printing
-    0-name.mp3, 0-rules.mp3            optional: this printing's own wording
-    0-flavor.mp3                       optional: this printing's own flavor reading
-    0-text.mp3                         optional: the whole card in one take
+    0-name/, 0-rules/                  optional: this printing's own wording
+    0-flavor/                          optional: this printing's own flavor reading
+    0-text/                            optional: the whole card in one take
     notes.md                           optional notes (pronunciations, retakes, …)
 
 data/phrases/<lang>/<kind>/3f/         shared by every card with the same text
-    cost-3f9a1c2b7d04.mp3              kind is cost, type, pt, loyalty or defense
-    cost-3f9a1c2b7d04.json
+    cost-3f9a1c2b7d04/                 kind is cost, type, pt, loyalty or defense
+
+each slot folder (0-name/ and so on):
+    20261130-201512-a1b2.mp3           a take; its ID is the UTC time it was recorded
+                                       plus a random suffix, so IDs sort oldest first
+    20261130-201512-a1b2.json          {"text", "reader", "license", "recorded_at"}
+    20261130-201512-a1b2.source.webm   the original recording, before MP3 conversion
+    chosen.json                        optional: {"take", "by", "at"}, the take that plays
 
 data/cache/joined/<id>.mp3             whole cards joined from their pieces
 ```
 
-Every reading has a `.json` with its text and credits, and may have a
+Every take has a `.json` with its text and credits, and may have a
 `.source.*` file. The `.source.*` files are the originals as recorded or
-uploaded. They're only there so a reading can be re-encoded later without
+uploaded. They're only there so a take can be re-encoded later without
 losing more quality, and the app never serves them. An upload that's already
-MP3 is stored as is, with no source file.
+MP3 is stored as is, with no source file. A slot folder disappears when its
+last take is deleted.
 
 Card folders are sharded by the first two characters of the ID, the way
 Scryfall's image CDN does it. A card reading's key is `<face>-<slot>`: `face`
@@ -239,6 +279,11 @@ For face `i` of a printing:
   rules text is the shared Oracle one, because it's in the printing's own
   wording.
 
+Within the slot that plays, the take is the preferred reader's if a
+`?reader=` is given and they recorded one, else the chosen take, else the
+newest. Joined whole cards use one voice where they can (see
+[Takes and voices](#takes-and-voices)).
+
 The server applies these rules for you:
 
 ```
@@ -247,11 +292,11 @@ The server applies these rules for you:
 /api/printing/<scryfall_id>/play/0-flavor    its flavor text
 ```
 
-Each URL redirects (302) to the actual audio file, or returns 404 if nothing
-is recorded yet. For the whole card, it redirects to
-`/api/joined/<id>`, a file named by a hash of the pieces that went into it.
-Re-recording a piece produces a new file, so joined files can be cached
-forever. To find a printing's `oracle_id` and texts, the server asks Scryfall
+Add `?reader=Name` to any of them to prefer that reader's takes. Each URL
+redirects (302) to the take that plays (`/api/<scope>/<id>/audio/<key>/<take>`),
+or returns 404 if nothing is recorded yet. For the whole card, it redirects to
+`/api/joined/<id>`, a file named by a hash of the takes that went into it. A
+different take produces a new file, so joined files can be cached forever. To find a printing's `oracle_id` and texts, the server asks Scryfall
 once per printing and remembers the answer until it restarts. The page's
 **🔗 Link** buttons use these URLs.
 
@@ -264,14 +309,16 @@ Every audio URL is public, and you can link to it or embed it directly:
        src="https://mtgaudio.example/api/printing/<scryfall_id>/play/0-text"></audio>
 ```
 
-- **`/play/` URLs** follow the rule above, so they keep working if a
-  printing-specific reading is added later. Direct file URLs
-  (`/api/<scope>/<id>/audio/<key>`) always point at that exact reading.
-- **Same URL after re-recording:** a new take is served at the same URL, so
-  links never need updating.
+- **`/play/` URLs** follow the rules above, so they keep working if a
+  printing-specific reading is added later, and play whichever take is
+  chosen. `/api/<scope>/<id>/audio/<key>` plays a slot's chosen (or newest)
+  take, and `/api/<scope>/<id>/audio/<key>/<take>` always plays that exact
+  take.
+- **Same URL after new takes:** `/play/` and slot URLs play the new take once
+  it's the one that plays, so links never need updating.
 - **Seeking works:** responses support Range requests.
 - **Credit the reader:** CC BY requires it. The reader name and license for
-  each reading are in the JSON at `/api/<scope>/<id>`.
+  each take are in the JSON at `/api/<scope>/<id>`.
 
 ## API
 
@@ -282,15 +329,18 @@ Every audio URL is public, and you can link to it or embed it directly:
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/<scope>/<id>` | `{scope, id, notes, readings: {"0-rules": {audio, text, reader, license, recorded_at}, …}}` (printing and oracle only) |
+| GET | `/api/<scope>/<id>` | `{scope, id, notes, readings: {"0-rules": slot, …}}` (printing and oracle only). A slot is the take that plays by default (`take, audio, text, reader, license, recorded_at`) plus `chosen` (a take ID or null) and `takes` (every take, newest first) |
 | POST | `/api/lookup` | body `{"ids": [...], "oracle_ids": [...], "phrases": {"en": [keys]}}` → `{"printings": {id: status}, "oracle": {oracle_id: status}, "phrases": {"en": {key: reading}}}` (only recorded phrases) |
 | GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
-| GET | `/api/<scope>/<id>/audio/<key>` | the audio file; supports Range requests, so players can seek |
+| GET | `/api/readers` | everyone who has recorded a take, most takes first: `[{"reader", "takes"}]` |
+| GET | `/api/<scope>/<id>/audio/<key>` | the take that plays (`?reader=Name` to prefer a reader); supports Range requests, so players can seek |
+| GET | `/api/<scope>/<id>/audio/<key>/<take>` | one take |
 | GET | `/api/printing/<id>/printed?set=<code>` | an English printing's printed wording from MTGJSON: `{"faces": [{"text", "type"}, …]}` |
-| GET | `/api/printing/<id>/play/<face>-<slot>` | 302 to the audio this printing plays: `text` (whole card), a piece, or `flavor` |
+| GET | `/api/printing/<id>/play/<face>-<slot>` | 302 to the audio this printing plays: `text` (whole card), a piece, or `flavor`. `?reader=Name` prefers that reader's takes |
 | GET | `/api/joined/<id>` | a whole card joined from its pieces (immutable) |
-| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; replaces any existing reading. For hashed keys, `text` must hash to the key |
-| DELETE | `/api/<scope>/<id>/audio/<key>` | removes the reading and its metadata |
+| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; adds a take and returns the status plus `take`, the new take's ID. For hashed keys, `text` must hash to the key |
+| PUT | `/api/<scope>/<id>/choose/<key>` | JSON `{"take": ID, "by": name}` makes that take the one that plays; `{"take": null}` lets the newest play |
+| DELETE | `/api/<scope>/<id>/audio/<key>/<take>` | removes one take (and the choice, if it was the chosen one) |
 | GET / PUT | `/api/<scope>/<id>/notes` | raw Markdown; PUT with a blank body deletes the notes (printing and oracle only) |
 
 The read routes send CORS headers for `https://scryfall.com`, so a userscript

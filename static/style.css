@@ -45,7 +45,7 @@ h4 { font-size: 15px; margin: 0; }
 
 #search { display: flex; gap: 8px; }
 #q { flex: 1; }
-input[type=search], input[type=text], textarea {
+input[type=search], input[type=text], textarea, select {
   font: inherit;
   color: inherit;
   background: var(--panel);
@@ -55,7 +55,7 @@ input[type=search], input[type=text], textarea {
 }
 .settings { font-size: 14px; color: var(--muted); }
 .settings label { display: flex; gap: 6px; align-items: center; }
-.settings input { padding: 3px 8px; font-size: 14px; }
+.settings input, .settings select { padding: 3px 8px; font-size: 14px; }
 textarea { width: 100%; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
 
 button, .btn {
@@ -154,6 +154,16 @@ pre.script.old { color: var(--muted); border-left: 3px solid var(--border); padd
 .warn { background: var(--warn-bg); color: var(--warn); border-radius: 6px; padding: 6px 10px; margin: 10px 0 0; font-size: 14px; }
 .slot audio { width: 100%; margin-top: 10px; }
 .credit { font-size: 13px; margin: 2px 0 0; }
+/* A slot's takes: who read each one and which one plays. */
+details.takes { margin-top: 6px; font-size: 13px; }
+details.takes summary { cursor: pointer; color: var(--muted); }
+details.takes ol { list-style: none; margin: 6px 0 0; padding: 0; }
+li.take { border-left: 3px solid var(--border); padding: 4px 0 6px 10px; margin-top: 6px; }
+li.take.playing { border-left-color: var(--accent); }
+.take-head { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.take-head .badge { margin-left: 0; font-size: 12px; padding: 0 6px; border-radius: 999px; background: var(--chip); }
+.slot li.take audio { margin-top: 4px; height: 32px; }
+li.take .row { margin-top: 4px; }
 
 ul.chips, ul.list { list-style: none; margin: 0; padding: 0; }
 ul.chips { display: flex; flex-wrap: wrap; gap: 6px; }
