@@ -2,15 +2,22 @@
 
 A small local tool for recording spoken readings of Magic: The Gathering cards.
 It's meant to be an audio resource for people who would rather hear a card than
-read it. Card text and flavor text are recorded separately, so listeners can
+read it.
+
+A card's text is recorded in pieces: **name**, **mana cost**, **type line**,
+**rules text**, and **power/toughness**, **loyalty** or **defense**. The server
+joins them into one recording of the whole card, and each piece can also be
+played on its own. **Flavor text** is recorded separately, so listeners can
 hear the rules on their own or the flavor on its own.
 
-- **Card text** is recorded once per card and shared by every printing. It's
-  keyed by Scryfall's [`oracle_id`](https://scryfall.com/docs/api/cards), which
-  identifies the card itself across all its printings.
-- **A printing's own wording**, for an older wording or another language, can
-  be recorded separately and plays instead of the shared reading for that
-  printing.
+- **Name and rules text** are recorded once per card and shared by every
+  printing. They're keyed by Scryfall's
+  [`oracle_id`](https://scryfall.com/docs/api/cards), which identifies the card
+  itself across all its printings. A printing in another language, or with an
+  older wording, gets its own readings, which play instead.
+- **Mana cost, type line and stats** repeat across thousands of cards
+  (`{1}{G}`, `Creature — Elf Druid`, `2/2`). Each exact text is recorded once
+  per language and shared by every card that has it.
 - **Flavor text** isn't part of Oracle and can differ between printings, but
   reprints often reuse it. A flavor reading is shared by every printing of the
   card whose flavor text is the same, matched by the text itself. A printing
@@ -90,27 +97,36 @@ readings.
    - a Scryfall ID
    - a card name (fuzzy matched): `karn scion`
 2. Each face of the card has a **Card text** block and, if the printing has
-   flavor text, a **Flavor text** block.
-   - **Shared by all printings:** the current Oracle wording (name, mana
-     cost, type line, rules text, then P/T, loyalty or defense). Recording it
-     covers every printing of the card.
-   - **This printing only:** shown automatically when the printed card
+   flavor text, a **Flavor text** block. The Card text block has a slot for
+   each piece the face has:
+   - **Name:** shared by every printing in English. Other languages record
+     the printed name for that printing.
+   - **Mana cost, Type line, Power/toughness, Loyalty, Defense:** shared by
+     every card with the exact same text in the printing's language, so many
+     of these are already recorded when you open a card. Mana costs appear as
+     symbols (`{2}{U}{U}`); read them however sounds natural ("two, blue,
+     blue").
+   - **Rules text:** the current Oracle wording, shared by every printing. A
+     **this printing only** slot appears automatically when the printed card
      doesn't match Oracle. Non-English printings use the printed text from
      Scryfall. English printings use the printed text from
      [MTGJSON](https://mtgjson.com) (its `originalText`, which comes from
      Gatherer), because Scryfall only stores Oracle wording for English cards.
      A printing whose only difference is a self-reference doesn't count as
      different. Since Oracle's 2024 update, Oracle text says "this creature"
-     where most older cards print the card's name. If neither has it, click **+ Add a reading of this printing's own
-     wording**, edit the script to match the physical card, and record.
+     where most older cards print the card's name. If neither source has the
+     printed wording, click **+ Add a reading of this printing's own rules
+     text**, edit the script to match the physical card, and record. When an
+     English printing's wording differs from Oracle, the shared slot says so
+     and asks you to confirm before recording into it, so a reading of the
+     physical card doesn't end up shared by every printing.
    - **Shared flavor text:** plays for every printing of the card with the
      same flavor text, including reprints released later. The caption says how
      many printings share it. **+ Add a reading of the flavor text for this
      printing only** records one that plays for this printing alone.
-
-   When this printing's wording differs from Oracle, or it isn't in English,
-   the shared block says so and asks you to confirm before recording into it,
-   so a reading of the physical card doesn't end up shared by every printing.
+   - **Whole card:** readings of the whole card in one take, made before
+     pieces existed. They appear only if one exists, and play until every
+     piece is recorded.
 3. Press **Record** (your browser asks for the microphone) or **Upload** an
    existing file (mp3, m4a, ogg, opus, webm, wav or flac). The server converts
    everything to MP3 (mono, 96 kbps) so links and embeds play on any device.
@@ -121,86 +137,111 @@ Double-faced, split, adventure and similar cards get a block for each face.
 
 Each reading saves the exact text that was read. If the Oracle wording later
 changes, for example after an erratum, the page warns you and shows the old
-wording so you can re-record. Printing-specific card-text readings aren't
-checked this way, because a printed card's wording never changes. Shared flavor
-readings don't need the check, because they're found by their text. If
-Scryfall corrects a flavor text, the printing just shows as needing a new
-reading, and the old one stays in the card's folder.
+wording so you can re-record. Printing-specific rules readings aren't checked
+this way, because a printed card's wording never changes. Shared flavor and
+phrase readings don't need the check, because they're found by their text. If
+the text changes, the card just shows as needing a new reading.
 
 Set **Reader credit** and **License** once; the browser remembers them. They're
 stored with every reading you make, because CC BY attribution needs the
 reader's name.
 
 The **Printings** row shows every printing of the card with how many of its
-readings are covered, such as `🎧 1/2` or `✓ 2/2`. Flavor text counts as
-covered by a shared reading of the same text. An English printing's card text
-counts as covered by the shared reading. Other languages need a reading in
-their own language to count as covered. The **Library** lists everything you've
-recorded. Pages are deep-linkable as `http://127.0.0.1:5050/#<scryfall-id>`.
+readings are covered, such as `🎧 1/2` or `✓ 2/2`. Each face's card text
+counts as covered when all its pieces are recorded, or when a whole-card
+reading exists. Flavor text counts as covered by a shared reading of the same
+text. A non-English printing needs readings in its own language for its card
+text to count as covered. The **Library** lists every card with readings
+(shared phrases aren't listed). Pages are deep-linkable as
+`http://127.0.0.1:5050/#<scryfall-id>`.
 
 ## Storage
 
 ```
 data/oracle/a/b/<oracle_id>/           shared by every printing
-    0-text.mp3                         card text, current Oracle wording
-    0-text.source.webm                 the original recording, before MP3 conversion
-    0-text.json                        {"text", "reader", "license", "recorded_at"}
-    1-text.mp3                         second face (multi-face cards)
+    0-name.mp3                         name
+    0-name.source.webm                 the original recording, before MP3 conversion
+    0-name.json                        {"text", "reader", "license", "recorded_at"}
+    0-rules.mp3                        rules text, current Oracle wording
+    1-name.mp3, 1-rules.mp3            second face (multi-face cards)
     flavor-3f9a1c2b7d04.mp3            a flavor text, shared by every printing that has it
-    flavor-3f9a1c2b7d04.json
+    0-text.mp3                         the whole card in one take (from before pieces)
 
 data/printings/c/d/<scryfall_id>/      one printing
-    0-text.mp3                         optional: this printing's own wording
-    0-text.json
+    0-name.mp3, 0-rules.mp3            optional: this printing's own wording
     0-flavor.mp3                       optional: this printing's own flavor reading
-    0-flavor.source.m4a
-    0-flavor.json
+    0-text.mp3                         optional: the whole card in one take
     notes.md                           optional notes (pronunciations, retakes, …)
+
+data/phrases/<lang>/<kind>/3f/         shared by every card with the same text
+    cost-3f9a1c2b7d04.mp3              kind is cost, type, pt, loyalty or defense
+    cost-3f9a1c2b7d04.json
+
+data/cache/joined/<id>.mp3             whole cards joined from their pieces
 ```
 
-The `.source.*` files are the originals as recorded or uploaded. They're only
-there so a reading can be re-encoded later without losing more quality, and
-the app never serves them. An upload that's already MP3 is stored as is, with
-no source file.
+Every reading has a `.json` with its text and credits, and may have a
+`.source.*` file. The `.source.*` files are the originals as recorded or
+uploaded. They're only there so a reading can be re-encoded later without
+losing more quality, and the app never serves them. An upload that's already
+MP3 is stored as is, with no source file.
 
-Folders are sharded by the first two characters of the ID, the way Scryfall's
-image CDN does it. A printing's reading key is `<face>-<slot>`: `face` is the
-index into Scryfall's `card_faces` (always `0` for single-faced cards), and
-`slot` is `text` or `flavor`. Reversible cards are the exception: each face has
-its own `oracle_id`, so each face's shared reading is `0-text` under that
-face's `oracle_id`.
+Card folders are sharded by the first two characters of the ID, the way
+Scryfall's image CDN does it. A card reading's key is `<face>-<slot>`: `face`
+is the index into Scryfall's `card_faces` (always `0` for single-faced cards),
+and `slot` is `name`, `rules`, `flavor` or `text` (whole card). Reversible
+cards are the exception: each face has its own `oracle_id`, so each face's
+shared readings use face `0` under that face's `oracle_id`.
 
-A shared flavor reading's key is `flavor-` plus the first 12 hex characters
-of the SHA-256 of its normalized flavor text. Normalizing turns runs of
-whitespace and line breaks into a single space, turns curly quotes and long
-dashes into plain ones, and trims the ends. Any printing can work out the key
-from its own flavor text, so reprints match with no lookup table. The server
-rejects an upload whose text doesn't hash to its key. The key sits in the
-`oracle_id` folder of the face it belongs to, so the same quote on two
-different cards stays separate.
+Shared flavor and phrase keys are the kind (`flavor`, `cost`, `type`, `pt`,
+`loyalty`, `defense`) plus the first 12 hex characters of the SHA-256 of the
+normalized text. Normalizing turns runs of whitespace and line breaks into a
+single space, turns curly quotes and long dashes into plain ones, and trims
+the ends. Any card can work out the key from its own text, so matches need no
+lookup table. The server rejects an upload whose text doesn't hash to its key.
+Flavor keys sit in the card's `oracle_id` folder, so the same quote on two
+different cards stays separate. Phrases sit under the language they're spoken
+in, sharded by the first two hex characters. The text hashed is exactly what
+the page shows: the mana cost as symbols (`{1}{G}`), the type line, `2/2`,
+`Loyalty: 3` or `Defense: 5`.
 
-Every name is URL- and filesystem-safe. Back up `data/` and you have everything.
+`data/cache` only holds joined audio, which is rebuilt on demand, so it's safe
+to delete. Every name is URL- and filesystem-safe. Back up `data/` and you
+have everything.
 
 ### Which reading plays for a printing
 
 For face `i` of a printing:
 
-- **Card text:** `printings/<scryfall_id>/<i>-text` if it exists, otherwise
-  `oracle/<oracle_id>/<i>-text`.
+- **Name, rules text:** `printings/<scryfall_id>/<i>-<piece>` if it exists,
+  otherwise (English printings only) `oracle/<oracle_id>/<i>-<piece>`.
+- **Mana cost, type line, P/T, loyalty, defense:**
+  `phrases/<lang>/<kind>/…/<kind>-<hash of the text>`, in the printing's
+  language.
 - **Flavor text:** `printings/<scryfall_id>/<i>-flavor` if it exists,
   otherwise `oracle/<oracle_id>/flavor-<hash of face i's flavor text>`.
+- **The whole card:** once every piece the face has is recorded, the pieces
+  are joined in reading order with a short pause between them. Until then, a
+  whole-card reading in one take: the printing's own, else the Oracle card's.
+  A printing's own whole-card reading also wins over complete pieces whose
+  rules text is the shared Oracle one, because it's in the printing's own
+  wording.
 
-The server applies this rule for you:
+The server applies these rules for you:
 
 ```
-/api/printing/<scryfall_id>/play/0-text      card text this printing plays
+/api/printing/<scryfall_id>/play/0-text      the whole card
+/api/printing/<scryfall_id>/play/0-name      one piece: name, cost, type, rules, pt, loyalty, defense
 /api/printing/<scryfall_id>/play/0-flavor    its flavor text
 ```
 
 Each URL redirects (302) to the actual audio file, or returns 404 if nothing
-is recorded yet. To find a printing's `oracle_id` and flavor text, the server
-asks Scryfall once per printing and remembers the answer until it restarts. It's the link the page's
-**🔗 Link** buttons use.
+is recorded yet. For the whole card, it redirects to
+`/api/joined/<id>`, a file named by a hash of the pieces that went into it.
+Re-recording a piece produces a new file, so joined files can be cached
+forever. To find a printing's `oracle_id` and texts, the server asks Scryfall
+once per printing and remembers the answer until it restarts. The page's
+**🔗 Link** buttons use these URLs.
 
 ## Linking and embedding
 
@@ -222,21 +263,23 @@ Every audio URL is public, and you can link to it or embed it directly:
 
 ## API
 
-`<scope>` is `printing` (with a Scryfall ID) or `oracle` (with an `oracle_id`).
-`<key>` is `0-text` or `0-flavor` for a printing, and `0-text` or
-`flavor-<hash>` for an Oracle card.
+`<scope>` is `printing` (with a Scryfall ID), `oracle` (with an `oracle_id`) or
+`phrase` (with a language code such as `en`). `<key>` is `0-name`, `0-rules`,
+`0-flavor` or `0-text` for a printing; `0-name`, `0-rules`, `0-text` or
+`flavor-<hash>` for an Oracle card; and `<kind>-<hash>` for a phrase.
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/<scope>/<id>` | `{scope, id, notes, readings: {"0-text": {audio, text, reader, license, recorded_at}, …}}` |
-| POST | `/api/lookup` | body `{"ids": [...], "oracle_ids": [...]}` → `{"printings": {id: status}, "oracle": {oracle_id: status}}` |
+| GET | `/api/<scope>/<id>` | `{scope, id, notes, readings: {"0-rules": {audio, text, reader, license, recorded_at}, …}}` (printing and oracle only) |
+| POST | `/api/lookup` | body `{"ids": [...], "oracle_ids": [...], "phrases": {"en": [keys]}}` → `{"printings": {id: status}, "oracle": {oracle_id: status}, "phrases": {"en": {key: reading}}}` (only recorded phrases) |
 | GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
 | GET | `/api/<scope>/<id>/audio/<key>` | the audio file; supports Range requests, so players can seek |
 | GET | `/api/printing/<id>/printed?set=<code>` | an English printing's printed wording from MTGJSON: `{"faces": [{"text", "type"}, …]}` |
-| GET | `/api/printing/<id>/play/<key>` | 302 to the audio this printing plays: its own reading, else the shared one |
-| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; replaces any existing reading. For `flavor-<hash>`, `text` must hash to the key |
+| GET | `/api/printing/<id>/play/<face>-<slot>` | 302 to the audio this printing plays: `text` (whole card), a piece, or `flavor` |
+| GET | `/api/joined/<id>` | a whole card joined from its pieces (immutable) |
+| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; replaces any existing reading. For hashed keys, `text` must hash to the key |
 | DELETE | `/api/<scope>/<id>/audio/<key>` | removes the reading and its metadata |
-| GET / PUT | `/api/<scope>/<id>/notes` | raw Markdown; PUT with a blank body deletes the notes |
+| GET / PUT | `/api/<scope>/<id>/notes` | raw Markdown; PUT with a blank body deletes the notes (printing and oracle only) |
 
 The read routes send CORS headers for `https://scryfall.com`, so a userscript
 running on Scryfall (which knows both IDs for the card on screen) could look up

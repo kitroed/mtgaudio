@@ -12,6 +12,7 @@ let current = null;          // Scryfall card object being shown
 let printingStatus = null;   // our server's status for that printing
 let printCount = null;       // how many printings the card has, once loadPrints knows
 let oracleStatus = {};       // oracle_id -> status, for the shared readings
+let phraseStatus = {};       // lang -> {phrase key -> reading}, for the shared phrases
 let savedNotes = "";         // last saved notes, for unsaved-changes tracking
 let recording = null;        // { rec, slotId } while the mic is live
 let passwordRequired = true; // from /api/config; assume locked until we know
@@ -19,12 +20,22 @@ let writeToken = localStorage.getItem("writeToken");
 const cardCache = new Map();     // scryfall id -> card
 const oracleCache = new Map();   // oracle id -> a card with that Oracle identity
 const drafts = new Map();        // edited scripts for printing-specific readings
-const flavorKeys = new Map();    // flavor text -> "flavor-<hash>", the shared reading's key
+const textKeys = new Map();      // "<kind>\0<text>" -> "<kind>-<hash>", for shared flavor and phrases
 let flavorCounts = new Map();    // flavor key -> how many of the card's printings have that text
 const printedCache = new Map();  // English card id -> printed wording per face (MTGJSON), or null
 const openOverrides = new Set(); // "<card id>:<face>" where the user asked to add one
 
 // --- what gets read ------------------------------------------------------------------
+
+// A card's text is recorded in pieces, read in this order. Name and rules text
+// belong to the card; the others ("phrases") repeat across many cards, so one
+// reading of each exact text is shared, per language.
+const PIECES = ["name", "cost", "type", "rules", "pt", "loyalty", "defense"];
+const PHRASE_KINDS = ["cost", "type", "pt", "loyalty", "defense"];
+const PIECE_LABELS = {
+  name: "Name", cost: "Mana cost", type: "Type line", rules: "Rules text",
+  pt: "Power/toughness", loyalty: "Loyalty", defense: "Defense",
+};
 
 function faces(card) {
   return card.card_faces?.length ? card.card_faces : [card];
@@ -33,17 +44,28 @@ function faces(card) {
 // Card text: name, cost, type line, rules text, and stats. With printed=true, uses
 // the printed wording when Scryfall has it (it only does for non-English printings).
 function textScript(face, printed) {
+  return Object.values(faceTexts(face, printed)).join("\n");
+}
+
+// The text of each piece a face has, in reading order. Non-English printings use
+// their printed name, type line and rules text. Mirrors face_texts() in app.py;
+// the phrase keys depend on it.
+function pieceTexts(card, face) {
+  return faceTexts(face, card.lang !== "en");
+}
+
+function faceTexts(face, printed) {
   const pick = (p, o) => (printed ? face[p] ?? face[o] : face[o]);
-  const lines = [pick("printed_name", "name")];
-  if (face.mana_cost) lines.push(face.mana_cost);
-  const type = pick("printed_type_line", "type_line");
-  if (type) lines.push(type);
-  const body = pick("printed_text", "oracle_text");
-  if (body) lines.push(body);
-  if (face.power != null) lines.push(`${face.power}/${face.toughness}`);
-  if (face.loyalty != null) lines.push(`Loyalty: ${face.loyalty}`);
-  if (face.defense != null) lines.push(`Defense: ${face.defense}`);
-  return lines.join("\n");
+  const texts = {
+    name: pick("printed_name", "name"),
+    cost: face.mana_cost,
+    type: pick("printed_type_line", "type_line"),
+    rules: pick("printed_text", "oracle_text"),
+  };
+  if (face.power != null) texts.pt = `${face.power}/${face.toughness}`;
+  if (face.loyalty != null) texts.loyalty = `Loyalty: ${face.loyalty}`;
+  if (face.defense != null) texts.defense = `Defense: ${face.defense}`;
+  return Object.fromEntries(Object.entries(texts).filter(([, v]) => v));
 }
 
 // MTGJSON's printed wording ({text, type}) for face i of an English printing, if loaded.
@@ -51,15 +73,13 @@ function printedWording(card, i) {
   return printedCache.get(card.id)?.[i] ?? null;
 }
 
-// The script for a printing's own reading: Scryfall's printed text for non-English
-// printings, MTGJSON's for English ones, or the Oracle text as a starting point.
+// The rules text for a printing's own reading: Scryfall's printed text for
+// non-English printings, MTGJSON's for English ones, or the Oracle text as a
+// starting point.
 function printingScript(card, face, i) {
-  if (card.lang !== "en") return textScript(face, true);
-  const p = printedWording(card, i);
-  if (!p?.text) return textScript(face, false);
-  return textScript({ ...face, printed_type_line: p.type, printed_text: p.text }, true);
+  if (card.lang !== "en") return pieceTexts(card, face).rules ?? "";
+  return printedWording(card, i)?.text ?? face.oracle_text ?? "";
 }
-
 // Oracle's 2024 update changed self-references ("Acrobatic Cheerleader") to "this
 // creature" and the like, so most older cards' printed wording differs only there.
 const SELF_REF = /\bthis (?:creature|artifact|enchantment|land|planeswalker|battle|permanent|spell|card|Aura|Equipment|Vehicle|Saga|Class|Case|Room|token)\b/gi;
@@ -72,18 +92,18 @@ function withoutSelfRefs(script, face) {
 // Oracle text (ignoring self-references, which every reading can pass over).
 function wordingDiffers(card, face, i) {
   return card.lang === "en" && !!printedWording(card, i)?.text
-    && !sameText(withoutSelfRefs(printingScript(card, face, i), face), withoutSelfRefs(textScript(face, false), face));
+    && !sameText(withoutSelfRefs(printingScript(card, face, i), face), withoutSelfRefs(face.oracle_text ?? "", face));
 }
-
 function flavorScript(face, card, i) {
   return face.flavor_text ?? (i === 0 ? card.flavor_text : null) ?? "";
 }
 
-// Shared flavor readings are keyed by a hash of the text, so every printing with
-// the same flavor text finds the same reading. Mirrors flavor_key() in app.py
+// Shared flavor readings and phrases are keyed by a hash of their text, so every
+// card with the same text finds the same reading. Mirrors text_key() in app.py
 // (same normalization, same hash); change both together.
-async function flavorKey(text) {
-  if (!flavorKeys.has(text)) {
+async function textKey(kind, text) {
+  const id = `${kind}\0${text}`;
+  if (!textKeys.has(id)) {
     const norm = text.normalize("NFC")
       .replace(/[\u2014\u2013]/g, "-")
       .replace(/[\u201c\u201d]/g, '"')
@@ -92,23 +112,48 @@ async function flavorKey(text) {
       .replace(/^ | $/g, "");
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(norm));
     const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-    flavorKeys.set(text, `flavor-${hex.slice(0, 12)}`);
+    textKeys.set(id, `${kind}-${hex.slice(0, 12)}`);
   }
-  return flavorKeys.get(text);
+  return textKeys.get(id);
 }
 
+// The key worked out by textKey, or null if it hasn't been yet.
+function keyFor(kind, text) {
+  return textKeys.get(`${kind}\0${text}`) ?? null;
+}
 // Hashing is async, so the keys are worked out before rendering, which is sync.
-function prepareFlavorKeys(cards) {
-  return Promise.all(cards.flatMap((card) =>
-    faces(card).map((face, i) => flavorScript(face, card, i)).filter(Boolean).map(flavorKey)));
+function prepareKeys(cards) {
+  return Promise.all(cards.flatMap((card) => faces(card).flatMap((face, i) => {
+    const flavor = flavorScript(face, card, i);
+    const phrases = Object.entries(pieceTexts(card, face)).filter(([kind]) => PHRASE_KINDS.includes(kind));
+    return [...(flavor ? [textKey("flavor", flavor)] : []), ...phrases.map(([kind, text]) => textKey(kind, text))];
+  })));
 }
 
+// Each face's phrase readings: {piece: {lang, key, text}}. Call prepareKeys first.
+function phraseRefs(card, face) {
+  return Object.fromEntries(Object.entries(pieceTexts(card, face))
+    .filter(([kind]) => PHRASE_KINDS.includes(kind))
+    .map(([kind, text]) => [kind, { lang: card.lang, key: keyFor(kind, text), text }]));
+}
+
+// What /api/lookup needs to know about these cards' phrases: {lang: [keys]}.
+function phraseKeys(cards) {
+  const out = {};
+  for (const card of cards) {
+    faces(card).forEach((face) => Object.values(phraseRefs(card, face)).forEach(({ lang, key }) => {
+      if (key) (out[lang] ??= new Set()).add(key);
+    }));
+  }
+  return Object.fromEntries(Object.entries(out).map(([lang, keys]) => [lang, [...keys]]));
+}
 // Where face i's shared flavor reading lives: the card's Oracle folder, under the
-// hash of its flavor text. Call prepareFlavorKeys first.
+// hash of its flavor text. Call prepareKeys first.
 function flavorRef(card, face, i) {
   const text = flavorScript(face, card, i);
   const o = oracleRef(card, face, i);
-  return text && o && flavorKeys.has(text) ? { oid: o.oid, key: flavorKeys.get(text) } : null;
+  const key = text && keyFor("flavor", text);
+  return key && o ? { oid: o.oid, key } : null;
 }
 
 // Where face i's shared reading lives. Usually (card.oracle_id, "<i>-text"); but on
@@ -124,16 +169,42 @@ function oracleIds(card) {
   return [...new Set(faces(card).map((f, i) => oracleRef(card, f, i)?.oid).filter(Boolean))];
 }
 
-// How many of a printing's readings are covered. Card text counts as covered by the
-// shared Oracle reading only for English printings; other languages need their own.
+// Which of a face's card-text readings are recorded, given lookup results st:
+// each piece (the printing's own, else the shared one), and any whole-card
+// readings in one take. Name and rules text only fall back to the (English)
+// Oracle card for English printings. Mirrors face_refs() in app.py.
+function faceReadings(card, face, i, st) {
+  const ps = st.printings[card.id]?.readings ?? {};
+  const o = oracleRef(card, face, i);
+  const os = (o && st.oracle[o.oid]?.readings) ?? {};
+  const j = o?.key.split("-")[0];  // the Oracle card's face index: 0 on reversible cards
+  const en = card.lang === "en";
+  const phrases = phraseRefs(card, face);
+  const pieces = {};
+  for (const piece of Object.keys(pieceTexts(card, face))) {
+    pieces[piece] = phrases[piece]
+      ? st.phrases?.[card.lang]?.[phrases[piece].key] ?? null
+      : ps[`${i}-${piece}`] ?? (en && o ? os[`${j}-${piece}`] : null) ?? null;
+  }
+  const complete = Object.values(pieces).every(Boolean);
+  const ownWhole = ps[`${i}-text`] ?? null;
+  const sharedWhole = (o && os[o.key]) ?? null;
+  // What the whole-card link plays (see whole_card() in app.py).
+  const rulesOwn = !("rules" in pieces) || !!ps[`${i}-rules`];
+  const plays = complete && (rulesOwn || !ownWhole) ? "pieces"
+    : ownWhole ? "own whole" : sharedWhole ? "shared whole" : null;
+  return { pieces, complete, ownWhole, sharedWhole, plays, covered: plays === "pieces" || plays === "own whole" || (en && !!sharedWhole) };
+}
+
+// How many of a printing's readings are covered: each face's card text (all its
+// pieces, or a whole-card reading) and its flavor text.
 function coverage(card, st) {
   const ps = st.printings[card.id]?.readings ?? {};
   let need = 0;
   let have = 0;
   faces(card).forEach((face, i) => {
-    const o = oracleRef(card, face, i);
     need++;
-    if (ps[`${i}-text`] || (card.lang === "en" && o && st.oracle[o.oid]?.readings[o.key])) have++;
+    if (faceReadings(card, face, i, st).covered) have++;
     if (flavorScript(face, card, i)) {
       const f = flavorRef(card, face, i);
       need++;
@@ -142,7 +213,6 @@ function coverage(card, st) {
   });
   return { need, have };
 }
-
 // --- small utilities -------------------------------------------------------------------
 
 function el(tag, props = {}, ...children) {
@@ -223,14 +293,13 @@ async function api(path, init = {}) {
   return body;
 }
 
-function lookup(ids, oracle_ids) {
+function lookup(ids, oracle_ids, phrases = {}) {
   return api("/api/lookup", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ids, oracle_ids }),
+    body: JSON.stringify({ ids, oracle_ids, phrases }),
   });
 }
-
 function remember(card) {
   cardCache.set(card.id, card);
   if (card.oracle_id && !oracleCache.has(card.oracle_id)) oracleCache.set(card.oracle_id, card);
@@ -347,13 +416,14 @@ async function loadPrinted(card) {
 
 async function refreshStatus() {
   const card = current;
-  const [st] = await Promise.all([lookup([card.id], oracleIds(card)), prepareFlavorKeys([card])]);
+  await prepareKeys([card]);
+  const st = await lookup([card.id], oracleIds(card), phraseKeys([card]));
   if (current?.id !== card.id) return;
   printingStatus = st.printings[card.id];
   oracleStatus = st.oracle;
+  phraseStatus = st.phrases;
   renderFaces();
 }
-
 function renderFaces() {
   const card = current;
   const fs = faces(card);
@@ -365,67 +435,138 @@ function renderFaces() {
 }
 
 function renderCardText(card, face, i) {
+  const st = { printings: { [card.id]: printingStatus }, oracle: oracleStatus, phrases: phraseStatus };
+  const fr = faceReadings(card, face, i, st);
   const oref = oracleRef(card, face, i);
-  const shared = oref && oracleStatus[oref.oid]?.readings[oref.key];
-  const ownKey = `${i}-text`;
-  const own = printingStatus.readings[ownKey];
-  const fromScryfall = face.printed_text != null;  // non-English printings only
-  const differs = wordingDiffers(card, face, i);   // English, via MTGJSON
-  const showOwn = own || fromScryfall || differs || !oref || (canEdit() && openOverrides.has(`${card.id}:${i}`));
-  // Why the shared (English Oracle) slot is the wrong place to read this printing's card.
-  const mismatch = card.lang !== "en"
-    ? `This printing isn't in English (${card.lang}).`
-    : differs ? "This printing's wording differs from Oracle." : null;
+  const texts = pieceTexts(card, face);
+  const total = Object.keys(fr.pieces).length;
+  const done = Object.values(fr.pieces).filter(Boolean).length;
 
-  let inUse = null;
-  if (own) inUse = "this printing's own reading";
-  else if (shared) inUse = card.lang === "en"
-    ? "the shared Oracle reading"
-    : "the shared English Oracle reading until one is recorded in this printing's language";
+  let plays;
+  if (fr.plays === "pieces") plays = "This printing plays the pieces below, joined into one recording.";
+  else if (fr.plays) {
+    const which = fr.plays === "own whole" ? "this printing's whole-card reading"
+      : card.lang === "en" ? "the shared whole-card reading" : "the shared English whole-card reading";
+    plays = fr.complete
+      ? `This printing plays ${which}, because it's in this printing's own wording.`
+      : `This printing plays ${which} until every piece is recorded (${done} of ${total} so far).`;
+  } else plays = `${done} of ${total} pieces recorded.`;
+
+  const wholeSlots = [
+    fr.ownWhole && { scope: "printing", id: card.id, key: `${i}-text`, label: "Whole card, this printing only", reading: fr.ownWhole },
+    fr.sharedWhole && { scope: "oracle", id: oref.oid, key: oref.key, label: "Whole card, shared", reading: fr.sharedWhole, checkStale: true },
+  ].filter(Boolean).map((slot) => renderSlot({
+    ...slot,
+    sub: "One take of the whole card, from before pieces · "
+      + (fr.complete ? "superseded by the pieces" : "plays until every piece is recorded"),
+    text: slot.reading.text ?? textScript(face, slot.scope === "printing"),
+  }));
 
   return el("div", { class: "block" },
     el("div", { class: "block-head" },
       el("h4", {}, "Card text"),
-      own || shared ? playLink(card, ownKey) : null,
-      el("span", { class: own || (shared && card.lang === "en") ? "pill on" : "pill" },
-        own || (shared && card.lang === "en") ? "Covered" : "Needs a reading"),
+      fr.plays ? playLink(card, `${i}-text`) : null,
+      el("span", { class: fr.covered ? "pill on" : "pill" }, fr.covered ? "Covered" : "Needs readings"),
     ),
-    inUse ? el("p", { class: "caption muted" }, `This printing plays ${inUse}.`) : null,
-    oref ? renderSlot({
+    el("p", { class: "caption muted" }, plays),
+    ...Object.keys(texts).map((piece) => renderPiece(card, face, i, piece, texts[piece])),
+    ...wholeSlots,
+  );
+}
+
+function renderPiece(card, face, i, piece, text) {
+  if (PHRASE_KINDS.includes(piece)) return renderPhrase(card, face, piece, text);
+  if (piece === "rules") return renderRules(card, face, i, text);
+  // The name: shared by every printing in English, per printing in other languages.
+  const oref = oracleRef(card, face, i);
+  const j = oref?.key.split("-")[0];
+  const own = printingStatus.readings[`${i}-name`];
+  const sharedOk = card.lang === "en" && oref;
+  return el("div", { class: "piece" },
+    sharedOk ? renderSlot({
+      scope: "oracle", id: oref.oid, key: `${j}-name`, label: PIECE_LABELS.name,
+      sub: `Shared by ${sharedAudience()}`,
+      text, reading: oracleStatus[oref.oid]?.readings[`${j}-name`], checkStale: true, compact: true,
+    }) : null,
+    own || !sharedOk ? renderSlot({
+      scope: "printing", id: card.id, key: `${i}-name`,
+      label: sharedOk ? `${PIECE_LABELS.name}, this printing only` : PIECE_LABELS.name,
+      sub: sharedOk ? "Plays instead of the shared reading" : `This printing only (${card.lang})`,
+      text: own?.text ?? text, reading: own, checkStale: true, compact: true,
+    }) : null,
+  );
+}
+
+const PHRASE_SHARED = {
+  cost: "Shared by every card with this mana cost",
+  type: "Shared by every card with this type line",
+  pt: "Shared by every card with this power and toughness",
+  loyalty: "Shared by every card with this loyalty",
+  defense: "Shared by every card with this defense",
+};
+
+function renderPhrase(card, face, piece, text) {
+  const ref = phraseRefs(card, face)[piece];
+  return el("div", { class: "piece" }, renderSlot({
+    scope: "phrase", id: ref.lang, key: ref.key, label: PIECE_LABELS[piece],
+    sub: PHRASE_SHARED[piece] + (ref.lang !== "en" ? `, in this language (${ref.lang})` : ""),
+    text, reading: phraseStatus[ref.lang]?.[ref.key], compact: true,
+  }));
+}
+
+// Rules text: the shared Oracle reading, and this printing's own wording when it
+// differs (another language, or an older printed wording from MTGJSON).
+function renderRules(card, face, i, text) {
+  const oref = oracleRef(card, face, i);
+  const j = oref?.key.split("-")[0];
+  const sharedKey = `${j}-rules`;
+  const shared = oref && oracleStatus[oref.oid]?.readings[sharedKey];
+  const ownKey = `${i}-rules`;
+  const own = printingStatus.readings[ownKey];
+  const en = card.lang === "en";
+  const fromScryfall = face.printed_text != null;  // non-English printings only
+  const differs = wordingDiffers(card, face, i);   // English, via MTGJSON
+  const showOwn = own || !en || differs || !oref || (canEdit() && openOverrides.has(`${card.id}:${i}`));
+  // The shared slot is the wrong place to read this printing's physical card.
+  const mismatch = differs ? "This printing's wording differs from Oracle." : null;
+
+  return el("div", { class: "piece" },
+    oref && en ? renderSlot({
       scope: "oracle",
       id: oref.oid,
-      key: oref.key,
-      label: "Shared by all printings",
-      sub: `Current Oracle wording · plays for ${sharedAudience()} unless a printing has its own reading`,
-      text: textScript(face, false),
+      key: sharedKey,
+      label: PIECE_LABELS.rules,
+      sub: `Current Oracle wording · shared by ${sharedAudience()} unless a printing has its own reading`,
+      text: face.oracle_text ?? "",
       reading: shared,
       checkStale: true,
-      note: mismatch && `${mismatch} Read the Oracle text here, and the printed card under “This printing only”.`,
-      caution: mismatch && `${mismatch}\n\nThis records the shared Oracle reading, which plays for every printing. To record the printed card, use “This printing only” instead.\n\nRecord the shared reading?`,
+      compact: true,
+      note: mismatch && `${mismatch} Read the Oracle text here, and the printed card under “this printing only”.`,
+      caution: mismatch && `${mismatch}\n\nThis records the shared Oracle reading, which plays for every printing. To record the printed card, use “this printing only” instead.\n\nRecord the shared reading?`,
     }) : null,
     showOwn ? renderSlot({
       scope: "printing",
       id: card.id,
       key: ownKey,
-      label: "This printing only",
+      label: en ? `${PIECE_LABELS.rules}, this printing only` : PIECE_LABELS.rules,
       sub: [
-        `${card.set_name} #${card.collector_number}${card.lang !== "en" ? ` (${card.lang})` : ""}`,
+        `${card.set_name} #${card.collector_number}${en ? "" : ` (${card.lang})`}`,
         fromScryfall ? "printed wording from Scryfall"
           : differs ? "printed wording from MTGJSON, which differs from Oracle"
-            : "edit the script to match the printed card",
-        "plays instead of the shared reading",
-      ].join(" · "),
-      text: own?.text ?? printingScript(card, face, i),
+            : en ? "edit the script to match the printed card" : "Scryfall has no printed text: edit the script to match the card",
+        en ? "plays instead of the shared reading" : null,
+      ].filter(Boolean).join(" · "),
+      text: own?.text ?? (en ? printingScript(card, face, i) : text),
       reading: own,
       editable: true,
+      compact: true,
     }) : el("button", {
       type: "button",
       class: "link edit-only",
       onclick: () => { openOverrides.add(`${card.id}:${i}`); renderFaces(); },
-    }, "+ Add a reading of this printing's own wording (when it differs from Oracle)"),
+    }, "+ Add a reading of this printing's own rules text (when it differs from Oracle)"),
   );
 }
-
 function sharedAudience() {
   if (printCount === 1) return "this card's only printing";
   return printCount ? `all ${printCount} printings` : "every printing";
@@ -491,7 +632,7 @@ function renderFlavor(card, face, i) {
   );
 }
 
-function renderSlot({ scope, id, key, label, sub, text, reading, editable, checkStale, flavor, note, caution }) {
+function renderSlot({ scope, id, key, label, sub, text, reading, editable, checkStale, flavor, note, caution, compact }) {
   editable = editable && canEdit();
   const slotId = `${scope}-${id}-${key}`;
   const isRec = recording?.slotId === slotId;
@@ -517,7 +658,7 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
   const getText = () => (editable ? script.value : text);
   const slot = { slotId, scope, id, key, label, getText, exists: !!reading, caution };
 
-  return el("div", { class: "slot" },
+  return el("div", { class: compact ? "slot compact" : "slot" },
     el("div", { class: "slot-head" },
       el("h5", {}, label),
       el("span", { class: reading ? "pill on" : "pill" }, reading ? "Recorded" : "Not recorded"),
@@ -555,15 +696,15 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
 // --- recording and uploading -------------------------------------------------------------
 
 function sharedBy(slot) {
+  if (slot.scope === "phrase") return "every card with this exact text";
   return slot.key.startsWith("flavor-")
     ? "every printing with this flavor text"
     : "every printing of this card";
 }
-
 function confirmReplace(slot) {
   if (slot.caution && !confirm(slot.caution)) return false;
   if (!slot.exists) return true;
-  const shared = slot.scope === "oracle" ? ` It's shared by ${sharedBy(slot)}.` : "";
+  const shared = slot.scope !== "printing" ? ` It's shared by ${sharedBy(slot)}.` : "";
   return confirm(`Replace the existing reading (${slot.label.toLowerCase()})?${shared}`);
 }
 
@@ -639,7 +780,7 @@ function setRecordButton(slotId, on) {
 }
 
 async function deleteReading(slot) {
-  const shared = slot.scope === "oracle" ? ` It's shared by ${sharedBy(slot)}.` : "";
+  const shared = slot.scope !== "printing" ? ` It's shared by ${sharedBy(slot)}.` : "";
   if (!confirm(`Delete this reading (${slot.label.toLowerCase()})?${shared}`)) return;
   await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}`, { method: "DELETE" });
   say("Reading deleted.");
@@ -700,7 +841,7 @@ async function loadPrints(card) {
   // Non-English printings aren't in Scryfall's (English) prints list; show this one first.
   const prints = res.data.some((p) => p.id === card.id) ? res.data : [card, ...res.data];
   printCount = Math.max(res.total_cards ?? 0, prints.length);
-  await prepareFlavorKeys(prints);
+  await prepareKeys(prints);
   if (current?.id !== card.id) return;
   flavorCounts = new Map();
   for (const p of prints) {
@@ -708,7 +849,7 @@ async function loadPrints(card) {
     keys.forEach((k) => flavorCounts.set(k, (flavorCounts.get(k) ?? 0) + 1));
   }
   if (printingStatus) renderFaces();
-  const st = await lookup(prints.map((p) => p.id), [...new Set(prints.flatMap(oracleIds))]);
+  const st = await lookup(prints.map((p) => p.id), [...new Set(prints.flatMap(oracleIds))], phraseKeys(prints));
   if (current?.id !== card.id) return;
 
   $("prints").replaceChildren(...prints.map((p) => {
@@ -749,6 +890,14 @@ async function resolveMany(items) {
   }
 }
 
+// "0-rules" -> "rules", "1-name" -> "name (face 2)", "flavor-3f9a…" -> "flavor".
+function readingName(key) {
+  if (key.startsWith("flavor-")) return "flavor";
+  const [face, slot] = key.split("-");
+  const name = slot === "text" ? "whole card" : slot;
+  return face === "0" ? name : `${name} (face ${Number(face) + 1})`;
+}
+
 async function loadLibrary() {
   const items = await api("/api/library");
   const ul = $("library");
@@ -764,7 +913,7 @@ async function loadLibrary() {
   ul.replaceChildren(...items.map((item) => {
     const oracle = item.scope === "oracle";
     const c = (oracle ? oracleCache : cardCache).get(item.id);
-    const keys = [...new Set(Object.keys(item.readings).map((k) => (k.startsWith("flavor-") ? "flavor" : k)))].join(", ");
+    const keys = [...new Set(Object.keys(item.readings).map(readingName))].join(", ");
     const where = oracle
       ? "Shared readings"
       : c && `${c.set.toUpperCase()} #${c.collector_number} · ${c.lang}`;

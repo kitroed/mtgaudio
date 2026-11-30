@@ -115,6 +115,12 @@ h5 { font-size: 14px; margin: 0; }
   margin-top: 8px;
 }
 textarea.script-edit { margin-top: 8px; font: inherit; font-size: 15px; }
+/* Pieces of the card text: one compact slot each. */
+.slot.compact { padding: 8px 12px; margin-top: 6px; }
+.slot.compact pre.script { margin-top: 4px; }
+.slot.compact .caption { margin-top: 0; }
+.slot.compact .row { margin-top: 6px; }
+.slot.compact audio { margin-top: 6px; height: 36px; }
 button.link {
   background: none;
   border: 1px dashed var(--border);
