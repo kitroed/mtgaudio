@@ -100,6 +100,10 @@ readings.
    Or press **🎲 Random** for a random paper card (no tokens, art cards or
    joke sets) that still needs readings. To narrow it down, type a Scryfall
    search with a filter first, such as `t:creature set:dom` or `cmc<3`.
+
+   With a card showing, **Next in set →** moves to the next card by
+   collector number, in Scryfall's set order and the same language, so you
+   can work through a set card by card.
 2. Each face of the card has a **Card text** block and, if the printing has
    flavor text, a **Flavor text** block. The Card text block starts with a
    **Whole card** player, which plays the same audio as the face's

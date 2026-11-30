@@ -393,6 +393,31 @@ async function randomCard() {
   return card;
 }
 
+// The printing after this one in its set, in Scryfall's set order (1, 1★, 2, …;
+// 200a, 200b; The List's XLN-123 sorts by the 123), in the same language. Searching
+// from the collector number's numeric part usually finds it on the first page; if
+// this printing isn't in those results, walk the whole set. Null at the end of the set.
+async function nextInSet(card) {
+  const base = `e:${card.set} lang:${card.lang}`;
+  const num = card.collector_number.match(/\d+(?=\D*$)/)?.[0];
+  for (const q of num ? [`${base} cn>=${num}`, base] : [base]) {
+    let url = "/cards/search?order=set&dir=asc&unique=prints&include_extras=true" +
+      `&include_variations=true&q=${encodeURIComponent(q)}`;
+    let seen = false;
+    while (url) {
+      const page = await scryfall(url);
+      for (const c of page.data) {
+        if (seen) return c;
+        seen = c.id === card.id;
+      }
+      url = page.has_more && page.next_page;
+      if (url) await sleep(100);  // be polite to Scryfall
+    }
+    if (seen) return null;
+  }
+  throw new Error(`Couldn't find ${card.set.toUpperCase()} #${card.collector_number} in its set's listing.`);
+}
+
 // --- showing a printing ----------------------------------------------------------------
 
 function notesDirty() {
@@ -1039,6 +1064,24 @@ $("random").addEventListener("click", guard(async () => {
   const card = await randomCard();
   say("");
   await show(card);
+}));
+
+$("next").addEventListener("click", guard(async () => {
+  if (!current) return;
+  const button = $("next");
+  button.disabled = true;  // a double click would otherwise skip a card
+  try {
+    say(`Finding the card after ${current.set.toUpperCase()} #${current.collector_number}…`);
+    const card = await nextInSet(current);
+    if (!card) {
+      say(`That's the last card in ${current.set_name}.`);
+      return;
+    }
+    say("");
+    await show(card);
+  } finally {
+    button.disabled = false;
+  }
 }));
 
 $("save").addEventListener("click", guard(saveNotes));
