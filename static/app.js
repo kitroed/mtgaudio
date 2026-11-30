@@ -396,24 +396,33 @@ async function randomCard() {
 // The printing after this one in its set, in Scryfall's set order (1, 1★, 2, …;
 // 200a, 200b; The List's XLN-123 sorts by the 123), in the same language. Searching
 // from the collector number's numeric part usually finds it on the first page; if
-// this printing isn't in those results, walk the whole set. Null at the end of the set.
+// this printing isn't in those results, walk the whole set. After the last card it
+// wraps around to the first: { card, wrapped }, or null when the set has only this card.
+function setSearchUrl(q) {
+  return "/cards/search?order=set&dir=asc&unique=prints&include_extras=true" +
+    `&include_variations=true&q=${encodeURIComponent(q)}`;
+}
+
 async function nextInSet(card) {
   const base = `e:${card.set} lang:${card.lang}`;
   const num = card.collector_number.match(/\d+(?=\D*$)/)?.[0];
   for (const q of num ? [`${base} cn>=${num}`, base] : [base]) {
-    let url = "/cards/search?order=set&dir=asc&unique=prints&include_extras=true" +
-      `&include_variations=true&q=${encodeURIComponent(q)}`;
+    let url = setSearchUrl(q);
     let seen = false;
     while (url) {
       const page = await scryfall(url);
       for (const c of page.data) {
-        if (seen) return c;
+        if (seen) return { card: c, wrapped: false };
         seen = c.id === card.id;
       }
       url = page.has_more && page.next_page;
       if (url) await sleep(100);  // be polite to Scryfall
     }
-    if (seen) return null;
+    if (seen) {
+      await sleep(100);
+      const first = (await scryfall(setSearchUrl(base))).data[0];
+      return first.id === card.id ? null : { card: first, wrapped: true };
+    }
   }
   throw new Error(`Couldn't find ${card.set.toUpperCase()} #${card.collector_number} in its set's listing.`);
 }
@@ -1072,13 +1081,13 @@ $("next").addEventListener("click", guard(async () => {
   button.disabled = true;  // a double click would otherwise skip a card
   try {
     say(`Finding the card after ${current.set.toUpperCase()} #${current.collector_number}…`);
-    const card = await nextInSet(current);
-    if (!card) {
-      say(`That's the last card in ${current.set_name}.`);
+    const next = await nextInSet(current);
+    if (!next) {
+      say(`That's the only card in ${current.set_name}.`);
       return;
     }
-    say("");
-    await show(card);
+    say(next.wrapped ? `That was the last card in ${current.set_name}; back to the first.` : "");
+    await show(next.card);
   } finally {
     button.disabled = false;
   }
