@@ -1,28 +1,39 @@
 """Audio readings of Magic card text, keyed by Scryfall IDs.
 
-Two scopes, each sharded like Scryfall's image CDN:
+A card's text is recorded in pieces: name, mana cost, type line, rules text,
+and power/toughness, loyalty or defense. Flavor text is recorded separately.
+Three scopes:
 
     data/oracle/a/b/<oracle_id>/      shared by every printing of a card
-        0-text.mp3                    card text in current Oracle wording
-        0-text.json                   what was read, who read it, license, when
-        1-text.mp3                    second face, for multi-face cards
+        0-name.mp3                    name (English)
+        0-name.json                   what was read, who read it, license, when
+        0-rules.mp3                   rules text in current Oracle wording
+        1-name.mp3, 1-rules.mp3       second face, for multi-face cards
         flavor-3f9a1c2b7d04.mp3       a flavor text, shared by every printing
-        flavor-3f9a1c2b7d04.json      that has it (key = hash of the text)
+                                      that has it (key = hash of the text)
+        0-text.mp3                    the whole card in one take (older readings)
 
     data/printings/c/d/<scryfall_id>/ one printing (set + number + language)
-        0-text.mp3                    optional: this printing's own wording;
-        0-text.json                   overrides the shared Oracle reading
-        0-flavor.mp3                  optional: this printing's own flavor
-        0-flavor.json                 reading; overrides the shared one
+        0-name.mp3, 0-rules.mp3       optional: this printing's own wording
+                                      (other languages, older wordings)
+        0-flavor.mp3                  optional: this printing's own flavor reading
+        0-text.mp3                    optional: the whole card in one take
         notes.md                      optional free-form notes
 
-A printing's reading key is "<face>-<slot>": face is the index into Scryfall's
-card_faces (0 for single-faced cards), slot is "text" or "flavor". Oracle scope
-has "<face>-text" and "flavor-<hash>" (see flavor_key).
+    data/phrases/<lang>/<kind>/3f/<kind>-3f9a1c2b7d04.mp3
+                                      mana cost, type line, P/T, loyalty or defense,
+                                      shared by every card with that exact text in
+                                      that language (key = kind + hash of the text)
 
-Resolving what to play for a printing, per face i:
-    card text = printing "<i>-text" if present, else oracle "<i>-text"
-    flavor    = printing "<i>-flavor" if present, else oracle "flavor-<hash of its flavor text>"
+Card-scope keys are "<face>-<slot>": face is the index into Scryfall's
+card_faces (0 for single-faced cards). Hashed keys (flavor and phrases) come
+from text_key().
+
+Resolving what to play for face i of a printing (face_refs):
+    each piece = printing "<i>-<piece>", else oracle "<i>-<piece>" (English only);
+                 phrases: phrase "<kind>-<hash>" in the printing's language
+    flavor     = printing "<i>-flavor", else oracle "flavor-<hash>"
+    whole card = printing "<i>-text", else oracle "<i>-text"
 """
 
 import hashlib
@@ -55,12 +66,27 @@ WRITE_TOKEN = os.environ.get("MTG_AUDIO_WRITE_TOKEN", "")
 if os.environ.get("MTG_AUDIO_REQUIRE_TOKEN") and not WRITE_TOKEN:
     sys.exit("MTG_AUDIO_WRITE_TOKEN must be set (MTG_AUDIO_REQUIRE_TOKEN is on)")
 
-SCOPE_DIRS = {"printing": "printings", "oracle": "oracle"}
-SCOPE = "<any(printing, oracle):scope>"
+SCOPE_DIRS = {"printing": "printings", "oracle": "oracle", "phrase": "phrases"}
+CARD_SCOPES = ("printing", "oracle")
+SCOPE = "<any(printing, oracle, phrase):scope>"
+CARD_SCOPE = "<any(printing, oracle):scope>"
+# Pieces of a card's text, in reading order. Name and rules are per card; the
+# rest repeat across many cards, so they're "phrases", shared by exact text.
+PIECES = ("name", "cost", "type", "rules", "pt", "loyalty", "defense")
+PHRASE_KINDS = ("cost", "type", "pt", "loyalty", "defense")
 KEY_RES = {
-    "printing": re.compile(r"[0-9]-(?:text|flavor)"),
-    "oracle": re.compile(r"[0-9]-text|flavor-[0-9a-f]{12}"),
+    # "<face>-text" is a whole-card reading in one take; the other slots are pieces.
+    "printing": re.compile(r"[0-9]-(?:text|name|rules|flavor)"),
+    "oracle": re.compile(r"[0-9]-(?:text|name|rules)|flavor-[0-9a-f]{12}"),
+    "phrase": re.compile(rf"(?:{'|'.join(PHRASE_KINDS)})-[0-9a-f]{{12}}"),
 }
+KEY_HINTS = {
+    "printing": '"0-name", "0-rules", "0-flavor" or "0-text"',
+    "oracle": '"0-name", "0-rules", "0-text" or "flavor-<12 hex>"',
+    "phrase": '"<cost|type|pt|loyalty|defense>-<12 hex>"',
+}
+HASHED_KEY_RE = re.compile(r"([a-z]+)-([0-9a-f]{12})")  # key derived from the text read
+LANG_RE = re.compile(r"[a-z]{2,3}")  # Scryfall language codes: en, ja, zhs, …
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 AUDIO_TYPES = {
     ".mp3": "audio/mpeg",
@@ -106,28 +132,53 @@ def valid_id(sid: str) -> str:
     return sid
 
 
+def valid_sid(scope: str, sid: str) -> str:
+    """A card scope's ID is a UUID; a phrase scope's is the language it's spoken in."""
+    if scope != "phrase":
+        return valid_id(sid)
+    sid = sid.lower()
+    if not LANG_RE.fullmatch(sid):
+        abort(400, description="not a Scryfall language code")
+    return sid
+
+
 def valid_key(scope: str, key: str) -> str:
     if not KEY_RES[scope].fullmatch(key):
-        hint = '"0-text" or "flavor-<12 hex>"' if scope == "oracle" else '"0-text" or "1-flavor"'
-        abort(400, description=f"{scope} reading must look like {hint}")
+        abort(400, description=f"{scope} reading must look like {KEY_HINTS[scope]}")
     return key
 
 
-# Flavor text isn't part of Oracle, but reprints often reuse it. A shared flavor
-# reading is keyed by a hash of the text, so every printing with the same flavor
-# finds it. Normalizing first means line breaks, spacing and quote/dash styles
-# don't matter. Mirrors flavorKey() in static/app.js; change both together.
-FLAVOR_SPACE_RE = re.compile(r"[ \t\r\n\u00a0]+")
-FLAVOR_CHARS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'"})
+# Shared flavor readings and phrases are keyed by a hash of their text, so every
+# card with the same text finds the same reading. Normalizing first means line
+# breaks, spacing and quote/dash styles don't matter. Mirrors textKey() in
+# static/app.js; change both together.
+TEXT_SPACE_RE = re.compile(r"[ \t\r\n\u00a0]+")
+TEXT_CHARS = str.maketrans({"\u2014": "-", "\u2013": "-", "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'"})
+
+
+def text_key(kind: str, text: str) -> str:
+    norm = TEXT_SPACE_RE.sub(" ", unicodedata.normalize("NFC", text).translate(TEXT_CHARS)).strip(" ")
+    return f"{kind}-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
 
 
 def flavor_key(text: str) -> str:
-    norm = FLAVOR_SPACE_RE.sub(" ", unicodedata.normalize("NFC", text).translate(FLAVOR_CHARS)).strip(" ")
-    return "flavor-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+    return text_key("flavor", text)
 
 
 def scope_dir(scope: str, sid: str) -> Path:
+    """A card's folder (printing or oracle scope)."""
     return DATA / SCOPE_DIRS[scope] / sid[0] / sid[1] / sid
+
+
+def reading_dir(scope: str, sid: str, key: str) -> Path:
+    """The folder a reading's files live in.
+
+    Phrases are sharded by language, kind and hash: phrases/en/cost/3f/cost-3f9a….mp3
+    """
+    if scope == "phrase":
+        kind, digest = key.split("-")
+        return DATA / SCOPE_DIRS[scope] / sid / kind / digest[:2]
+    return scope_dir(scope, sid)
 
 
 def audio_files(folder: Path, key: str) -> list[Path]:
@@ -142,22 +193,43 @@ def read_meta(path: Path) -> dict:
         return {}
 
 
+def reading_info(audio: Path) -> dict:
+    meta = read_meta(audio.with_name(f"{audio.stem}.json"))
+    return {
+        "audio": audio.name,
+        "text": meta.get("text"),
+        "reader": meta.get("reader"),
+        "license": meta.get("license"),
+        "recorded_at": meta.get("recorded_at"),
+    }
+
+
 def status(scope: str, sid: str) -> dict:
+    """Every reading in a card's folder (printing or oracle scope)."""
     folder = scope_dir(scope, sid)
     readings = {}
     if folder.is_dir():
         for audio in sorted(folder.iterdir()):
             key = audio.stem
             if audio.suffix in AUDIO_TYPES and KEY_RES[scope].fullmatch(key) and key not in readings:
-                meta = read_meta(folder / f"{key}.json")
-                readings[key] = {
-                    "audio": audio.name,
-                    "text": meta.get("text"),
-                    "reader": meta.get("reader"),
-                    "license": meta.get("license"),
-                    "recorded_at": meta.get("recorded_at"),
-                }
+                readings[key] = reading_info(audio)
     return {"scope": scope, "id": sid, "notes": (folder / "notes.md").is_file(), "readings": readings}
+
+
+def scope_status(scope: str, sid: str, key: str) -> dict:
+    """What a write returns: the card's status, or for a phrase, that phrase."""
+    if scope == "phrase":
+        return {"scope": scope, "id": sid, "readings": phrase_status(sid, [key])}
+    return status(scope, sid)
+
+
+def phrase_status(lang: str, keys: list[str]) -> dict:
+    """The recorded ones among some phrase readings: {key: reading}."""
+    found = {}
+    for key in keys:
+        if audio := audio_files(reading_dir("phrase", lang, key), key):
+            found[key] = reading_info(audio[0])
+    return found
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -227,6 +299,12 @@ def normalize_newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def keys_list(keys) -> list[str]:
+    if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+        abort(400, description="phrases must map a language to a list of keys")
+    return keys
+
+
 def id_list(body: dict, field: str) -> list[str]:
     ids = body.get(field, [])
     if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
@@ -291,26 +369,33 @@ def check_auth():
 
 # --- status ------------------------------------------------------------------
 
-@app.get(f"/api/{SCOPE}/<sid>")
+@app.get(f"/api/{CARD_SCOPE}/<sid>")
 def get_status(scope, sid):
     return status(scope, valid_id(sid))
 
 
 @app.post("/api/lookup")
 def lookup():
-    """Body: {"ids": [scryfall ids], "oracle_ids": [oracle ids]}.
+    """Body: {"ids": [scryfall ids], "oracle_ids": [oracle ids], "phrases": {lang: [keys]}}.
 
-    Returns {"printings": {id: status}, "oracle": {oracle_id: status}}.
+    Returns {"printings": {id: status}, "oracle": {oracle_id: status},
+    "phrases": {lang: {key: reading}}}, where phrases lists only recorded ones.
     """
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
-        abort(400, description='expected {"ids": [...], "oracle_ids": [...]}')
+        abort(400, description='expected {"ids": [...], "oracle_ids": [...], "phrases": {...}}')
     ids, oracle_ids = id_list(body, "ids"), id_list(body, "oracle_ids")
-    if len(ids) + len(oracle_ids) > MAX_LOOKUP_IDS:
-        abort(400, description=f"at most {MAX_LOOKUP_IDS} ids per lookup")
+    phrases = body.get("phrases", {})
+    if not isinstance(phrases, dict):
+        abort(400, description="phrases must map a language to a list of keys")
+    phrases = {valid_sid("phrase", lang): [valid_key("phrase", k) for k in keys_list(keys)]
+               for lang, keys in phrases.items()}
+    if len(ids) + len(oracle_ids) + sum(map(len, phrases.values())) > MAX_LOOKUP_IDS:
+        abort(400, description=f"at most {MAX_LOOKUP_IDS} ids and phrases per lookup")
     return {
         "printings": {sid: status("printing", sid) for sid in ids},
         "oracle": {oid: status("oracle", oid) for oid in oracle_ids},
+        "phrases": {lang: phrase_status(lang, keys) for lang, keys in phrases.items()},
     }
 
 
@@ -318,8 +403,8 @@ def lookup():
 def library():
     """Every printing and Oracle card with readings or notes, newest first."""
     items = []
-    for scope, dirname in SCOPE_DIRS.items():
-        for folder in (DATA / dirname).glob("*/*/*"):
+    for scope in CARD_SCOPES:
+        for folder in (DATA / SCOPE_DIRS[scope]).glob("*/*/*"):
             if not folder.is_dir() or not UUID_RE.fullmatch(folder.name):
                 continue
             s = status(scope, folder.name)
@@ -336,7 +421,8 @@ def library():
 
 @app.get(f"/api/{SCOPE}/<sid>/audio/<key>")
 def get_audio(scope, sid, key):
-    found = audio_files(scope_dir(scope, valid_id(sid)), valid_key(scope, key))
+    sid, key = valid_sid(scope, sid), valid_key(scope, key)
+    found = audio_files(reading_dir(scope, sid, key), key)
     if not found:
         abort(404, description="no reading recorded")
     path = found[0]
@@ -351,9 +437,10 @@ def get_audio(scope, sid, key):
 def put_audio(scope, sid, key):
     """Multipart form: audio (file), text (what was read), reader, license.
 
-    Replaces any existing reading for this key.
+    Replaces any existing reading for this key. Hashed keys (shared flavor and
+    phrases) must match the text: they're how other cards find the reading.
     """
-    sid, key = valid_id(sid), valid_key(scope, key)
+    sid, key = valid_sid(scope, sid), valid_key(scope, key)
     upload = request.files.get("audio")
     if upload is None:
         abort(400, description='expected a multipart form with an "audio" file')
@@ -372,10 +459,10 @@ def put_audio(scope, sid, key):
         "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
-    if key.startswith("flavor-") and flavor_key(meta["text"]) != key:
-        abort(400, description="the text doesn't match this flavor reading's key")
+    if (m := HASHED_KEY_RE.fullmatch(key)) and text_key(m[1], meta["text"]) != key:
+        abort(400, description="the text doesn't match this reading's key")
 
-    folder = scope_dir(scope, sid)
+    folder = reading_dir(scope, sid, key)
     try:
         store_audio(folder, key, data, ext)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
@@ -384,7 +471,7 @@ def put_audio(scope, sid, key):
         prune(folder)
         abort(400, description="couldn't read that audio file")
     atomic_write(folder / f"{key}.json", json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
-    return status(scope, sid)
+    return scope_status(scope, sid, key)
 
 
 SCRYFALL_API = "https://api.scryfall.com"
@@ -401,52 +488,112 @@ def fetch_card(sid: str) -> dict:
     return fetch_json(f"{SCRYFALL_API}/cards/{sid}", timeout=10)
 
 
-def shared_refs(card: dict) -> list[dict[str, tuple[str, str]]]:
-    """For each face of a printing, where its shared readings live.
+def face_texts(card: dict, face: dict) -> dict[str, str]:
+    """The text of each piece a face has, in reading order.
 
-    {"text": (oracle_id, key), "flavor": (oracle_id, "flavor-<hash>")}, either
-    missing when there's none. Card text is usually (card oracle_id, "<face>-text");
-    on reversible cards each face is its own Oracle card, so it's (face oracle_id,
-    "0-text"). Mirrors oracleRef() and flavorScript() in static/app.js.
+    Non-English printings use their printed name, type line and rules text.
+    Mirrors pieceTexts() in static/app.js; the phrase keys depend on it.
     """
+    printed = card.get("lang", "en") != "en"
+
+    def pick(printed_field, field):
+        value = face.get(printed_field) if printed else None
+        return value if value is not None else face.get(field)
+
+    texts = {
+        "name": pick("printed_name", "name"),
+        "cost": face.get("mana_cost"),
+        "type": pick("printed_type_line", "type_line"),
+        "rules": pick("printed_text", "oracle_text"),
+    }
+    if face.get("power") is not None:
+        texts["pt"] = f"{face['power']}/{face.get('toughness')}"
+    if face.get("loyalty") is not None:
+        texts["loyalty"] = f"Loyalty: {face['loyalty']}"
+    if face.get("defense") is not None:
+        texts["defense"] = f"Defense: {face['defense']}"
+    return {piece: text for piece, text in texts.items() if text}
+
+
+Ref = tuple[str, str, str]  # (scope, id, key)
+
+
+def face_refs(card: dict) -> list[dict]:
+    """For each face of a printing, where each of its readings could be, best first.
+
+    {"pieces": [(piece, [ref, …]), …] in reading order, "flavor": [ref, …],
+     "whole": [ref, …]}. A printing's own reading comes before the shared one.
+    Name and rules text fall back to the Oracle card only for English printings;
+    phrases are looked up in the printing's language. On reversible cards each
+    face is its own Oracle card, so its shared readings use face index 0 under
+    that face's oracle_id. Mirrors oracleRef() and friends in static/app.js.
+    """
+    sid, lang = card["id"], card.get("lang", "en")
     card_oid = card.get("oracle_id")
-    refs = []
+    out = []
     for i, face in enumerate(card.get("card_faces") or [card]):
         face_oid = face.get("oracle_id") if face is not card else None
-        if face_oid and face_oid != card_oid:
-            oid, text_key = face_oid, "0-text"
-        else:
-            oid, text_key = card_oid, f"{i}-text"
-        ref = {}
-        if oid and UUID_RE.fullmatch(oid):
-            ref["text"] = (oid, text_key)
-            flavor = face.get("flavor_text") or (card.get("flavor_text") if i == 0 else None)
-            if flavor:
-                ref["flavor"] = (oid, flavor_key(flavor))
-        refs.append(ref)
-    return refs
+        oid, j = (face_oid, 0) if face_oid and face_oid != card_oid else (card_oid, i)
+        if not (oid and UUID_RE.fullmatch(oid)):
+            oid = None
+
+        def own_then_oracle(slot: str, oracle_ok: bool = True) -> list[Ref]:
+            refs = [("printing", sid, f"{i}-{slot}")]
+            if oid and oracle_ok:
+                refs.append(("oracle", oid, f"{j}-{slot}"))
+            return refs
+
+        pieces = []
+        for piece, text in face_texts(card, face).items():
+            if piece in PHRASE_KINDS:
+                pieces.append((piece, [("phrase", lang, text_key(piece, text))]))
+            else:
+                pieces.append((piece, own_then_oracle(piece, oracle_ok=lang == "en")))
+        flavor = face.get("flavor_text") or (card.get("flavor_text") if i == 0 else None)
+        out.append({
+            "pieces": pieces,
+            "flavor": [("printing", sid, f"{i}-flavor")] + ([("oracle", oid, flavor_key(flavor))] if oid and flavor else []),
+            # A whole-card reading in one take: the printing's own, or the Oracle card's.
+            "whole": own_then_oracle("text"),
+        })
+    return out
+
+
+def find_reading(refs: list[Ref]) -> tuple[Ref, Path] | None:
+    """The first of these readings that's recorded, and its audio file."""
+    for ref in refs:
+        if found := audio_files(reading_dir(*ref), ref[2]):
+            return ref, found[0]
+    return None
 
 
 @lru_cache(maxsize=4096)
-def printing_refs(sid: str) -> tuple[dict[str, tuple[str, str]], ...]:
-    """shared_refs() for a printing, from Scryfall.
+def printing_refs(sid: str) -> tuple[dict, ...]:
+    """face_refs() for a printing, from Scryfall.
 
     Cached for the life of the process (a redeploy clears it); failures raise, so
     they aren't cached.
     """
-    return tuple(shared_refs(fetch_card(sid)))
+    return tuple(face_refs(fetch_card(sid)))
+
+
+PLAY_KEY_RE = re.compile(rf"([0-9])-(text|flavor|{'|'.join(PIECES)})")
 
 
 @app.get("/api/printing/<sid>/play/<key>")
 def play(sid, key):
     """Redirect to the audio a printing actually plays, for linking and embedding.
 
-    The printing's own reading if it has one, otherwise the shared one: the
-    Oracle reading for card text, the reading of the same flavor text for flavor.
+    key is "<face>-<slot>": "text" for the whole card, "flavor", or one piece
+    ("name", "cost", "type", "rules", "pt", "loyalty", "defense"). The printing's
+    own reading wins; otherwise the shared one.
     """
-    sid, key = valid_id(sid), valid_key("printing", key)
-    if audio_files(scope_dir("printing", sid), key):
-        return redirect(url_for("get_audio", scope="printing", sid=sid, key=key))
+    sid = valid_id(sid)
+    if not (m := PLAY_KEY_RE.fullmatch(key)):
+        abort(400, description=f'play key must look like "0-text", "0-flavor" or "0-<{"|".join(PIECES)}>"')
+    face, slot = int(m[1]), m[2]
+    if KEY_RES["printing"].fullmatch(key) and audio_files(scope_dir("printing", sid), key):
+        return redirect(url_for("get_audio", scope="printing", sid=sid, key=key))  # no Scryfall needed
     try:
         refs = printing_refs(sid)
     except urllib.error.HTTPError as e:
@@ -455,10 +602,12 @@ def play(sid, key):
         abort(502, description=f"Scryfall lookup failed (HTTP {e.code})")
     except (urllib.error.URLError, TimeoutError, ValueError):
         abort(502, description="Scryfall lookup failed")
-    face, slot = key.split("-")
-    ref = refs[int(face)].get(slot) if int(face) < len(refs) else None
-    if ref and audio_files(scope_dir("oracle", ref[0]), ref[1]):
-        return redirect(url_for("get_audio", scope="oracle", sid=ref[0], key=ref[1]))
+    if face >= len(refs):
+        abort(404, description="the printing has no such face")
+    candidates = {"text": refs[face]["whole"], "flavor": refs[face]["flavor"], **dict(refs[face]["pieces"])}
+    if hit := find_reading(candidates.get(slot, [])):
+        scope, rid, rkey = hit[0]
+        return redirect(url_for("get_audio", scope=scope, sid=rid, key=rkey))
     abort(404, description="no reading recorded")
 
 
@@ -523,13 +672,13 @@ def get_printed(sid):
 
 @app.delete(f"/api/{SCOPE}/<sid>/audio/<key>")
 def delete_audio(scope, sid, key):
-    sid, key = valid_id(sid), valid_key(scope, key)
-    folder = scope_dir(scope, sid)
+    sid, key = valid_sid(scope, sid), valid_key(scope, key)
+    folder = reading_dir(scope, sid, key)
     for path in audio_files(folder, key) + source_files(folder, key):
         path.unlink(missing_ok=True)
     (folder / f"{key}.json").unlink(missing_ok=True)
     prune(folder)
-    return status(scope, sid)
+    return scope_status(scope, sid, key)
 
 
 @app.cli.command("transcode")
@@ -579,7 +728,8 @@ def share_flavor(dry_run):
             continue
         for key in keys:
             face = int(key[0])
-            ref = refs[face].get("flavor") if face < len(refs) else None
+            shared = [r for r in refs[face]["flavor"] if r[0] == "oracle"] if face < len(refs) else []
+            ref = shared[0][1:] if shared else None
             meta = read_meta(folder / f"{key}.json")
             where = f"printing {sid} {key}"
             if not ref:
@@ -603,7 +753,7 @@ def share_flavor(dry_run):
 
 # --- notes -------------------------------------------------------------------
 
-@app.get(f"/api/{SCOPE}/<sid>/notes")
+@app.get(f"/api/{CARD_SCOPE}/<sid>/notes")
 def get_notes(scope, sid):
     path = scope_dir(scope, valid_id(sid)) / "notes.md"
     if not path.is_file():
@@ -613,7 +763,7 @@ def get_notes(scope, sid):
     return resp
 
 
-@app.put(f"/api/{SCOPE}/<sid>/notes")
+@app.put(f"/api/{CARD_SCOPE}/<sid>/notes")
 def put_notes(scope, sid):
     """Body is the raw Markdown. A blank body deletes the notes."""
     sid = valid_id(sid)
