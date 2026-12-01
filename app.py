@@ -44,6 +44,7 @@ Resolving what to play for face i of a printing (face_refs):
     flavor     = printing "<i>-flavor", else oracle "flavor-<hash>"
     whole card = the pieces joined (in one voice where possible; see one_voice),
                  else printing "<i>-text", else oracle "<i>-text"
+    card + flavor ("<i>-all") = the whole card, a longer pause, then the flavor text
 """
 
 import hashlib
@@ -737,20 +738,21 @@ def printing_refs(sid: str) -> tuple[dict, ...]:
     return tuple(face_refs(fetch_card(sid)))
 
 
-PLAY_KEY_RE = re.compile(rf"([0-9])-(text|flavor|{'|'.join(PIECES)})")
+PLAY_KEY_RE = re.compile(rf"([0-9])-(text|all|flavor|{'|'.join(PIECES)})")
 
 # Whole-card audio joined from the pieces, cached by what went into it. The name
 # changes whenever a different take goes into it, so the files never change and
 # can be cached forever; old ones are just left behind (data/cache is safe to delete).
 JOINED = DATA / "cache" / "joined"
 JOINED_RE = re.compile(r"[0-9a-f]{24}")
-JOIN_GAP = 0.4  # seconds of silence between pieces
+JOIN_GAP = 0.4    # seconds of silence between pieces
+FLAVOR_GAP = 1.0  # a longer pause before the flavor text
 
 
-def joined_audio(paths: list[Path]) -> str:
-    """Join audio files into one MP3, with a short pause between them. Returns its ID."""
+def joined_audio(paths: list[Path], gaps: list[float]) -> str:
+    """Join audio files into one MP3, with gaps[n] seconds of silence after file n. Returns its ID."""
     signature = [[str(p.relative_to(DATA)), p.stat().st_mtime_ns, p.stat().st_size] for p in paths]
-    digest = hashlib.sha256(json.dumps([JOIN_GAP, MP3_ARGS, signature]).encode()).hexdigest()[:24]
+    digest = hashlib.sha256(json.dumps([gaps, MP3_ARGS, signature]).encode()).hexdigest()[:24]
     out = JOINED / f"{digest}.mp3"
     if out.is_file():
         return digest
@@ -758,7 +760,7 @@ def joined_audio(paths: list[Path]) -> str:
     inputs, chains = [], []
     for n, path in enumerate(paths):
         inputs += ["-i", str(path)]
-        pad = f",apad=pad_dur={JOIN_GAP}" if n < len(paths) - 1 else ""
+        pad = f",apad=pad_dur={gaps[n]}" if n < len(paths) - 1 else ""
         chains.append(f"[{n}:a]aresample=44100,aformat=channel_layouts=mono{pad}[a{n}]")
     graph = ";".join(chains) + ";" + "".join(f"[a{n}]" for n in range(len(paths))) + f"concat=n={len(paths)}:v=0:a=1[out]"
     with tempfile.TemporaryDirectory(dir=JOINED, prefix=".tmp-") as tmp:
@@ -791,27 +793,46 @@ def one_voice(slots: dict[str, Slot], reader: str = "") -> list[Take]:
     return [s.pick(reader) for s in slots.values()]
 
 
-def whole_card(refs: dict, reader: str = "") -> tuple[str, str] | tuple[str, Ref, Take] | None:
-    """What a face's whole-card link plays: ("joined", id) or ("take", ref, take).
+Item = tuple[Ref, Take]  # a take, and the slot it's in
 
-    The pieces, joined (see one_voice), once every piece is recorded. Until then,
-    a whole-card reading in one take: the printing's own, else the Oracle card's.
+
+def card_text(refs: dict, reader: str = "") -> tuple[list[Item], Item | None]:
+    """What a face's card text plays, in order, and a fallback if joining fails.
+
+    Every piece (see one_voice), once every piece is recorded. Until then, a
+    whole-card reading in one take: the printing's own, else the Oracle card's.
     A printing's own whole-card reading also wins over complete pieces whose rules
     text is the shared Oracle one, since it's in the printing's own wording.
     """
     own, shared = find_slot(refs["whole"][:1]), find_slot(refs["whole"][1:])
+    single = own or shared
+    single_item = (single[0], single[1].pick(reader)) if single else None
     hits = {piece: find_slot(cands) for piece, cands in refs["pieces"]}
     complete = FFMPEG and hits and all(hits.values())
     rules_own = hits.get("rules") is None or hits["rules"][0][0] == "printing"
     if complete and (rules_own or not own):
         takes = one_voice({piece: hit[1] for piece, hit in hits.items()}, reader)
-        try:
-            return "joined", joined_audio([t.path for t in takes])
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
-            stderr = getattr(e, "stderr", b"") or b""
-            app.logger.warning("joining pieces failed: %s %s", e, stderr.decode(errors="replace")[-500:])
-    hit = own or shared
-    return ("take", hit[0], hit[1].pick(reader)) if hit else None
+        return [(hit[0], take) for hit, take in zip(hits.values(), takes)], single_item
+    return ([single_item] if single_item else []), None
+
+
+def card_and_flavor(refs: dict, reader: str = "") -> tuple[list[Item], list[float], Item | None]:
+    """The card text, then the flavor text after a longer pause: (items, gaps, fallback).
+
+    The flavor take is the preferred reader's if they recorded one, else the card
+    text's reader's (when one person read it all), else the slot's usual take.
+    Either part may be missing; then it's just the other.
+    """
+    items, fallback = card_text(refs, reader)
+    gaps = [JOIN_GAP] * max(len(items) - 1, 0)
+    voices = {take.reader for _, take in items}
+    voice = voices.pop() if len(voices) == 1 else ""
+    if hit := find_slot(refs["flavor"]):
+        ref, slot = hit
+        if items:
+            gaps.append(FLAVOR_GAP)
+        items.append((ref, slot.by(reader) or slot.by(voice) or slot.default()))
+    return items, gaps, fallback
 
 
 @app.get("/api/joined/<digest>")
@@ -826,20 +847,37 @@ def take_redirect(ref: Ref, take: Take):
     return redirect(url_for("get_take", scope=scope, sid=rid, key=rkey, take=take.id))
 
 
+def play_items(items: list[Item], gaps: list[float], fallback: Item | None):
+    """Redirect to one take, or to these takes joined."""
+    if not items:
+        abort(404, description="no reading recorded")
+    if len(items) == 1 or not FFMPEG:
+        return take_redirect(*(items[0] if len(items) == 1 else fallback or items[0]))
+    try:
+        return redirect(url_for("get_joined", digest=joined_audio([take.path for _, take in items], gaps)))
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
+        stderr = getattr(e, "stderr", b"") or b""
+        app.logger.warning("joining takes failed: %s %s", e, stderr.decode(errors="replace")[-500:])
+    if fallback:
+        return take_redirect(*fallback)
+    abort(503, description="couldn't join the readings")
+
+
 @app.get("/api/printing/<sid>/play/<key>")
 def play(sid, key):
     """Redirect to the audio a printing actually plays, for linking and embedding.
 
-    key is "<face>-<slot>": "text" for the whole card (see whole_card), "flavor",
-    or one piece ("name", "cost", "type", "rules", "pt", "loyalty", "defense").
+    key is "<face>-<slot>": "text" for the whole card (see card_text), "all" for
+    the whole card then its flavor text (see card_and_flavor), "flavor", or one piece
+    ("name", "cost", "type", "rules", "pt", "loyalty", "defense").
     The printing's own reading wins; otherwise the shared one. Within a slot,
     ?reader=<name> prefers that reader's take; otherwise the chosen, else newest.
     """
     sid, reader = valid_id(sid), reader_param()
     if not (m := PLAY_KEY_RE.fullmatch(key)):
-        abort(400, description=f'play key must look like "0-text", "0-flavor" or "0-<{"|".join(PIECES)}>"')
+        abort(400, description=f'play key must look like "0-text", "0-all", "0-flavor" or "0-<{"|".join(PIECES)}>"')
     face, slot = int(m[1]), m[2]
-    if slot != "text" and KEY_RES["printing"].fullmatch(key):
+    if slot not in ("text", "all") and KEY_RES["printing"].fullmatch(key):
         own = ("printing", sid, key)
         if hit := find_slot([own]):
             return take_redirect(own, hit[1].pick(reader))  # no Scryfall needed
@@ -854,15 +892,13 @@ def play(sid, key):
     if face >= len(refs):
         abort(404, description="the printing has no such face")
     if slot == "text":
-        result = whole_card(refs[face], reader)
-        if result and result[0] == "joined":
-            return redirect(url_for("get_joined", digest=result[1]))
-        if result:
-            return take_redirect(result[1], result[2])
-    else:
-        candidates = {"flavor": refs[face]["flavor"], **dict(refs[face]["pieces"])}
-        if hit := find_slot(candidates.get(slot, [])):
-            return take_redirect(hit[0], hit[1].pick(reader))
+        items, fallback = card_text(refs[face], reader)
+        return play_items(items, [JOIN_GAP] * max(len(items) - 1, 0), fallback)
+    if slot == "all":
+        return play_items(*card_and_flavor(refs[face], reader))
+    candidates = {"flavor": refs[face]["flavor"], **dict(refs[face]["pieces"])}
+    if hit := find_slot(candidates.get(slot, [])):
+        return take_redirect(hit[0], hit[1].pick(reader))
     abort(404, description="no reading recorded")
 
 

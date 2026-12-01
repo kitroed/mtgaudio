@@ -120,8 +120,10 @@ printing-only takes.
    flavor text, a **Flavor text** block. The Card text block starts with a
    **Whole card** player, which plays the same audio as the face's
    `/play/<face>-text` link (see
-   [Which reading plays](#which-reading-plays-for-a-printing)). Below it is a
-   slot for each piece the face has:
+   [Which reading plays](#which-reading-plays-for-a-printing)). When the face
+   has a flavor reading, tick **+ flavor** to hear the flavor text after the
+   card text (`/play/<face>-all`); the browser remembers the choice, and the
+   🔗 Link follows it. Below the player is a slot for each piece the face has:
    - **Name:** shared by every printing in English. Other languages record
      the printed name for that printing.
    - **Mana cost, Type line, Power/toughness, Loyalty, Defense:** shared by
@@ -280,6 +282,11 @@ For face `i` of a printing:
   A printing's own whole-card reading also wins over complete pieces whose
   rules text is the shared Oracle one, because it's in the printing's own
   wording.
+- **The whole card with its flavor text:** the whole card as above, a
+  one-second pause, then the flavor text. The flavor take is the preferred
+  reader's if there is one, otherwise the same reader as the card text when
+  one person read it all, otherwise the flavor slot's usual take. If either
+  part isn't recorded yet, it plays just the other.
 
 Within the slot that plays, the take is the preferred reader's if a
 `?reader=` is given and they recorded one, else the chosen take, else the
@@ -290,13 +297,14 @@ The server applies these rules for you:
 
 ```
 /api/printing/<scryfall_id>/play/0-text      the whole card
+/api/printing/<scryfall_id>/play/0-all       the whole card, then its flavor text
 /api/printing/<scryfall_id>/play/0-name      one piece: name, cost, type, rules, pt, loyalty, defense
 /api/printing/<scryfall_id>/play/0-flavor    its flavor text
 ```
 
 Add `?reader=Name` to any of them to prefer that reader's takes. Each URL
 redirects (302) to the take that plays (`/api/<scope>/<id>/audio/<key>/<take>`),
-or returns 404 if nothing is recorded yet. For the whole card, it redirects to
+or returns 404 if nothing is recorded yet. For the whole card (with or without flavor), it redirects to
 `/api/joined/<id>`, a file named by a hash of the takes that went into it. A
 different take produces a new file, so joined files can be cached forever. To find a printing's `oracle_id` and texts, the server asks Scryfall
 once per printing and remembers the answer until it restarts. The page's
@@ -338,7 +346,7 @@ Every audio URL is public, and you can link to it or embed it directly:
 | GET | `/api/<scope>/<id>/audio/<key>` | the take that plays (`?reader=Name` to prefer a reader); supports Range requests, so players can seek |
 | GET | `/api/<scope>/<id>/audio/<key>/<take>` | one take |
 | GET | `/api/printing/<id>/printed?set=<code>` | an English printing's printed wording from MTGJSON: `{"faces": [{"text", "type"}, …]}` |
-| GET | `/api/printing/<id>/play/<face>-<slot>` | 302 to the audio this printing plays: `text` (whole card), a piece, or `flavor`. `?reader=Name` prefers that reader's takes |
+| GET | `/api/printing/<id>/play/<face>-<slot>` | 302 to the audio this printing plays: `text` (whole card), `all` (whole card, then flavor text), a piece, or `flavor`. `?reader=Name` prefers that reader's takes |
 | GET | `/api/joined/<id>` | a whole card joined from its pieces (immutable) |
 | PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; adds a take and returns the status plus `take`, the new take's ID. For hashed keys, `text` must hash to the key |
 | PUT | `/api/<scope>/<id>/choose/<key>` | JSON `{"take": ID, "by": name}` makes that take the one that plays; `{"take": null}` lets the newest play |

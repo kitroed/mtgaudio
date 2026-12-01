@@ -26,6 +26,7 @@ const printedCache = new Map();  // English card id -> printed wording per face 
 const openOverrides = new Set(); // "<card id>:<face>" where the user asked to add one
 const openTakes = new Set();     // slot ids whose list of takes is expanded
 let voice = localStorage.getItem("voice") ?? "";  // the listener's preferred reader, or ""
+let withFlavor = localStorage.getItem("withFlavor") === "1";  // Whole card player adds the flavor text
 
 // --- what gets read ------------------------------------------------------------------
 
@@ -533,6 +534,7 @@ function renderCardText(card, face, i) {
   const texts = pieceTexts(card, face);
   const total = Object.keys(fr.pieces).length;
   const done = Object.values(fr.pieces).filter(Boolean).length;
+  const flavor = faceFlavor(card, face, i).playing;
 
   let plays;
   if (fr.plays === "pieces") plays = "This printing plays the pieces below, joined into one recording.";
@@ -557,32 +559,52 @@ function renderCardText(card, face, i) {
   return el("div", { class: "block" },
     el("div", { class: "block-head" },
       el("h4", {}, "Card text"),
-      fr.plays ? playLink(card, `${i}-text`) : null,
+      fr.plays ? playLink(card, withFlavor && flavor ? `${i}-all` : `${i}-text`) : null,
       el("span", { class: fr.covered ? "pill on" : "pill" }, fr.covered ? "Covered" : "Needs readings"),
     ),
     el("p", { class: "caption muted" }, plays),
-    fr.plays ? wholeCardPlayer(card, face, i, fr) : null,
+    fr.plays ? wholeCardPlayer(card, face, i, fr, flavor) : null,
     ...Object.keys(texts).map((piece) => renderPiece(card, face, i, piece, texts[piece])),
     ...wholeSlots,
   );
 }
 
 // Plays what the whole-card link plays: the pieces joined (in one voice where
-// possible), or a one-take reading. The ?v= changes whenever a take is added,
-// deleted or chosen, so the player fetches the new audio instead of reusing
-// what it loaded before.
-function wholeCardPlayer(card, face, i, fr) {
-  const stamps = [...Object.values(fr.pieces), fr.ownWhole, fr.sharedWhole]
+// possible), or a one-take reading; with "+ flavor" ticked, then the flavor text.
+// The ?v= changes whenever a take is added, deleted or chosen, so the player
+// fetches the new audio instead of reusing what it loaded before.
+function wholeCardPlayer(card, face, i, fr, flavor) {
+  const both = withFlavor && flavor;
+  const stamps = [...Object.values(fr.pieces), fr.ownWhole, fr.sharedWhole, both ? flavor : null]
     .map((r) => (r ? `${r.chosen}:${r.takes.map((t) => t.take).join(",")}` : "")).join("|");
   return el("div", { class: "whole-player" },
-    el("span", { class: "whole-label" }, "Whole card"),
+    el("span", { class: "whole-label" }, both ? "Whole card + flavor" : "Whole card"),
     el("audio", {
       controls: true,
       preload: "metadata",
-      "aria-label": `Whole card: ${face.printed_name ?? face.name}`,
-      src: `/api/printing/${card.id}/play/${i}-text?v=${hashString(stamps)}${voiceQuery("&")}`,
+      "aria-label": `${both ? "Whole card and flavor text" : "Whole card"}: ${face.printed_name ?? face.name}`,
+      src: `/api/printing/${card.id}/play/${i}-${both ? "all" : "text"}?v=${hashString(stamps)}${voiceQuery("&")}`,
     }),
+    flavor ? el("label", { class: "with-flavor", title: "Play the flavor text after the card text" },
+      el("input", {
+        type: "checkbox",
+        checked: withFlavor,
+        onchange: (e) => {
+          withFlavor = e.target.checked;
+          localStorage.setItem("withFlavor", withFlavor ? "1" : "0");
+          renderFaces();
+        },
+      }),
+      "+ flavor") : null,
   );
+}
+
+// The flavor readings of face i: the printing's own, the shared one, and which plays.
+function faceFlavor(card, face, i) {
+  const own = printingStatus.readings[`${i}-flavor`] ?? null;
+  const fref = flavorRef(card, face, i);
+  const shared = (fref && oracleStatus[fref.oid]?.readings[fref.key]) ?? null;
+  return { own, shared, playing: own ?? shared };
 }
 
 // A short, stable fingerprint of a string (not for security).
@@ -708,10 +730,9 @@ function playLink(card, key) {
 function renderFlavor(card, face, i) {
   const ownKey = `${i}-flavor`;
   const text = flavorScript(face, card, i);
-  const own = printingStatus.readings[ownKey];
+  const { own, shared } = faceFlavor(card, face, i);
   if (!text && !own) return null;
   const fref = flavorRef(card, face, i);
-  const shared = fref && oracleStatus[fref.oid]?.readings[fref.key];
   const showOwn = own || !fref || (canEdit() && openOverrides.has(`${card.id}:${i}:flavor`));
   const count = fref && flavorCounts.get(fref.key);
   const covered = own || shared;
