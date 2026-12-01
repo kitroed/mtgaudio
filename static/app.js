@@ -1110,6 +1110,9 @@ function renderLibrary() {
     return { item, keys, takes };
   }).filter((r) => !who || r.keys.length);
 
+  // The RSS link follows the filter: everyone's recordings, or one reader's.
+  $("feed-link").href = `/feed.xml${who ? `?reader=${encodeURIComponent(libraryReader)}` : ""}`;
+  $("feed-link").title = who ? `${libraryReader}'s recordings as an RSS feed` : "Recording activity as an RSS feed";
   $("library-count").textContent = who
     ? `${rows.length} card${rows.length === 1 ? "" : "s"}, ${rows.reduce((n, r) => n + r.takes, 0)} takes (shared phrases aren't listed)`
     : "";

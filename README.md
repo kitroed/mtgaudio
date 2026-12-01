@@ -356,6 +356,28 @@ Every audio URL is public, and you can link to it or embed it directly:
 - **Credit the reader:** CC BY requires it. The reader name and license for
   each take are in the JSON at `/api/<scope>/<id>`.
 
+## Activity feed
+
+`/feed.xml` is an RSS feed of recent recording sessions, newest first, and
+`/feed.xml?reader=Name` is one reader's. The **RSS** link by the Library
+heading follows the Speaker filter. A session is one reader's takes on one
+card, less than an hour apart, for example:
+
+> **Krenko, Mob Boss — Dylan Kreibaum**
+> Dylan Kreibaum recorded the name, mana cost, type line, rules text,
+> power/toughness and flavor text for Krenko, Mob Boss (Foundations (FDN) #204).
+
+Each item links to the card's `/card/` page and shows the card image. Shared
+phrases (mana cost, type line, P/T, …) appear in the session of a card that
+has that text; any that don't fit a session get a "Shared phrases" item. An
+item appears with a session's first take and grows as more are added, keeping
+the same ID, so a bot that posts each new item posts a session once, early.
+Deleted takes drop out. The feed holds the 50 most recent sessions.
+
+Any feed reader can follow it. To post new recordings in a Discord channel,
+point a feed bot such as MonitoRSS at it; each post's link gets the card's
+preview.
+
 ## API
 
 `<scope>` is `printing` (with a Scryfall ID), `oracle` (with an `oracle_id`) or
@@ -368,6 +390,7 @@ Every audio URL is public, and you can link to it or embed it directly:
 | GET | `/api/<scope>/<id>` | `{scope, id, notes, readings: {"0-rules": slot, …}}` (printing and oracle only). A slot is the take that plays by default (`take, audio, text, reader, license, recorded_at`) plus `chosen` (a take ID or null) and `takes` (every take, newest first) |
 | POST | `/api/lookup` | body `{"ids": [...], "oracle_ids": [...], "phrases": {"en": [keys]}}` → `{"printings": {id: status}, "oracle": {oracle_id: status}, "phrases": {"en": {key: reading}}}` (only recorded phrases) |
 | GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
+| GET | `/feed.xml` | RSS feed of recent recording sessions; `?reader=Name` for one reader's |
 | GET | `/api/readers` | everyone who has recorded a take, most takes first: `[{"reader", "takes"}]` |
 | GET | `/api/<scope>/<id>/audio/<key>` | the take that plays (`?reader=Name` to prefer a reader); supports Range requests, so players can seek |
 | GET | `/api/<scope>/<id>/audio/<key>/<take>` | one take |

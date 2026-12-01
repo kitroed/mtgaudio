@@ -58,17 +58,21 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from functools import lru_cache
 from pathlib import Path
 
 import click
 from flask import Flask, Response, abort, redirect, request, send_from_directory, url_for
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("MTG_AUDIO_DATA", ROOT / "data")).resolve()
@@ -133,6 +137,9 @@ MAX_LOOKUP_IDS = 1000
 CORS_ORIGIN = "https://scryfall.com"
 
 app = Flask(__name__, static_folder=str(ROOT / "static"), static_url_path="/static")
+# Behind the HTTPS proxy: take the scheme and host it says the visitor used, so
+# absolute URLs (the RSS feed's links) come out as https://<public host>/….
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 # Make browsers revalidate the page and its JS/CSS, so a redeploy takes effect on reload.
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
@@ -693,8 +700,13 @@ def delete_take(scope, sid, key, take):
 SCRYFALL_API = "https://api.scryfall.com"
 
 
-def fetch_json(url: str, timeout: float) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "mtg_audio/1.0", "Accept": "application/json"})
+def fetch_json(url: str, timeout: float, body: dict | None = None) -> dict:
+    """GET a JSON URL, or POST body as JSON."""
+    headers = {"User-Agent": "mtg_audio/1.0", "Accept": "application/json"}
+    data = None
+    if body is not None:
+        data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.load(resp)
 
@@ -1183,6 +1195,212 @@ def rename_reader(old, new, dry_run):
                 os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
     verb = "to rename" if dry_run else "renamed"
     print(f"{counts['reader']} take{'s' * (counts['reader'] != 1)} and {counts['by']} choice{'s' * (counts['by'] != 1)} {verb}")
+
+
+# --- activity feed -----------------------------------------------------------
+
+FEED_ITEMS = 50
+SESSION_GAP = timedelta(hours=1)  # takes closer together than this are one session
+# What each slot is called in the feed, in reading order.
+SLOT_LABELS = {"name": "name", "cost": "mana cost", "type": "type line", "rules": "rules text",
+               "pt": "power/toughness", "loyalty": "loyalty", "defense": "defense",
+               "flavor": "flavor text", "text": "whole card"}
+
+
+@dataclass(frozen=True)
+class Activity:
+    """One take, as the feed sees it."""
+    scope: str
+    sid: str       # printing or Oracle ID, or a phrase's language
+    key: str
+    take: str
+    reader: str    # as written on the take
+    when: datetime
+
+
+def all_activity(reader: str = "") -> list[Activity]:
+    """Every take (only the reader's, given one in reader_key form), oldest first."""
+    out = []
+    for scope in SCOPE_DIRS:
+        for folder in slot_folders(scope):
+            # phrases/<lang>/<kind>/<xx>/<key>; cards: <scope>/a/b/<id>/<key>
+            sid = folder.parents[2].name if scope == "phrase" else folder.parent.name
+            for meta_path in folder.glob("*.json"):
+                take = meta_path.stem
+                if not TAKE_RE.fullmatch(take) or not audio_files(folder, take):
+                    continue
+                meta = read_meta(meta_path)
+                name = " ".join((meta.get("reader") or "").split())
+                if reader and reader_key(name) != reader:
+                    continue
+                try:
+                    when = datetime.fromisoformat(meta["recorded_at"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                out.append(Activity(scope, sid, folder.name, take, name, when))
+    return sorted(out, key=lambda a: a.when)
+
+
+# Printing or Oracle ID -> {"id": a printing, "oracle_id", "summary": card_summary(),
+# "phrases": the card's phrase keys}, or None if Scryfall doesn't know it. Filled in by lookup_cards; kept until restart.
+CARD_INFO: dict[str, dict | None] = {}
+
+
+def lookup_cards(ids: set[str], oracle_ids: set[str]) -> None:
+    """Fetch what the feed needs about cards it hasn't seen, 75 at a time (Scryfall's limit).
+
+    Failures leave the cards unknown; the feed then shows their IDs.
+    """
+    wanted = [{"id": i} for i in sorted(ids) if i not in CARD_INFO]
+    wanted += [{"oracle_id": o} for o in sorted(oracle_ids) if o not in CARD_INFO]
+    for n in range(0, len(wanted), 75):
+        if n:
+            time.sleep(0.1)  # be polite to Scryfall
+        try:
+            data = fetch_json(f"{SCRYFALL_API}/cards/collection", timeout=15, body={"identifiers": wanted[n:n + 75]})
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            app.logger.warning("Scryfall collection lookup failed: %s", e)
+            return
+        for card in data.get("data", []):
+            phrases = {text_key(kind, text) for face in (card.get("card_faces") or [card])
+                       for kind, text in face_texts(card, face).items() if kind in PHRASE_KINDS}
+            info = {"id": card["id"], "oracle_id": card.get("oracle_id"), "summary": card_summary(card), "phrases": phrases}
+            CARD_INFO[card["id"]] = info
+            # Reversible cards have an oracle_id per face, not one for the card.
+            for oid in [card.get("oracle_id")] + [f.get("oracle_id") for f in card.get("card_faces", [])]:
+                if oid:
+                    CARD_INFO.setdefault(oid, info)
+        for missing in data.get("not_found", []):
+            CARD_INFO.setdefault(missing.get("id") or missing.get("oracle_id"), None)
+
+
+def slot_of(key: str) -> tuple[int, str]:
+    """"0-rules" -> (0, "rules"), "1-name" -> (1, "name"), "flavor-3f9a…" -> (0, "flavor")."""
+    head, _, rest = key.partition("-")
+    return (int(head), rest) if head.isdigit() else (0, head)
+
+
+def slot_label(face: int, slot: str) -> str:
+    """(0, "rules") -> "rules text", (1, "name") -> "name (face 2)"."""
+    label = SLOT_LABELS.get(slot, slot)
+    return label if face == 0 else f"{label} (face {face + 1})"
+
+
+def sessions(activity: list[Activity]) -> list[dict]:
+    """Group takes into sessions: one reader, one card, takes less than SESSION_GAP apart.
+
+    Shared phrases (mana cost, type line, …) join the nearest session in time, within
+    SESSION_GAP, of the same reader on a card that has that text; otherwise they
+    form their own.
+    """
+    def card_of(a: Activity) -> str:
+        info = CARD_INFO.get(a.sid)
+        return info["oracle_id"] if info and info.get("oracle_id") else a.sid
+
+    found: list[dict] = []
+    latest: dict[tuple[str, str], dict] = {}
+    phrases = []
+    for a in activity:
+        if a.scope == "phrase":
+            phrases.append(a)
+            continue
+        group = (reader_key(a.reader), card_of(a))
+        s = latest.get(group)
+        if s and a.when - s["end"] <= SESSION_GAP:
+            s["takes"].append(a)
+            s["end"] = a.when
+        else:
+            s = latest[group] = {"reader": a.reader, "card": group[1], "takes": [a], "start": a.when, "end": a.when}
+            found.append(s)
+    for a in phrases:
+        near = [s for s in found if reader_key(s["reader"]) == reader_key(a.reader)
+                and s["start"] - SESSION_GAP <= a.when <= s["end"] + SESSION_GAP
+                and a.key in (CARD_INFO.get(s["card"]) or {}).get("phrases", ())]
+        if near:
+            s = min(near, key=lambda s: min(abs(a.when - s["start"]), abs(a.when - s["end"])))
+            s["takes"].append(a)
+            s["start"], s["end"] = min(s["start"], a.when), max(s["end"], a.when)
+            continue
+        group = (reader_key(a.reader), f"phrases:{a.sid}")
+        s = latest.get(group)
+        if s and a.when - s["end"] <= SESSION_GAP:
+            s["takes"].append(a)
+            s["end"] = a.when
+        else:
+            s = latest[group] = {"reader": a.reader, "card": None, "takes": [a], "start": a.when, "end": a.when}
+            found.append(s)
+    return found
+
+
+def feed_item(s: dict, base: str) -> str:
+    """One session as an RSS <item>."""
+    takes = s["takes"]
+    reader = s["reader"] or "An unnamed reader"
+    counts: dict[tuple[int, str], int] = {}
+    for a in takes:
+        counts[slot_of(a.key)] = counts.get(slot_of(a.key), 0) + 1
+    order = list(SLOT_LABELS)
+    labels = [slot_label(*fs) + (f" ({n} takes)" if n > 1 else "")
+              for fs, n in sorted(counts.items(), key=lambda i: (i[0][0], order.index(i[0][1]) if i[0][1] in order else 99))]
+    what = names_list(labels)
+    first = min(takes, key=lambda a: a.when)
+    if s["card"] is None:
+        title = f"Shared phrases — {reader}"
+        link, image = f"{base}/", None
+        text = f"{reader} recorded {what}, shared by every card with the same text."
+    else:
+        printing = next((a.sid for a in takes if a.scope == "printing"), None)
+        info = CARD_INFO.get(printing or first.sid) or CARD_INFO.get(s["card"])
+        summary = info["summary"] if info else {"name": s["card"], "where": None, "image": None}
+        link = f"{base}/card/{printing or info['id']}" if (printing or info) else f"{base}/"
+        image = summary["image"]
+        title = f"{summary['name']} — {reader}"
+        where = f" ({summary['where']})" if summary["where"] else ""
+        text = f"{reader} recorded the {what} for {summary['name']}{where}."
+    body = f"<p>{html.escape(text)}</p>" + (f'<p><img src="{html.escape(image)}" alt="" width="244"></p>' if image else "")
+    return "".join([
+        "<item>",
+        f"<title>{html.escape(title)}</title>",
+        f"<link>{html.escape(link)}</link>",
+        f'<guid isPermaLink="false">mtg-audio:{first.scope}:{first.sid}:{first.key}:{first.take}</guid>',
+        f"<pubDate>{format_datetime(s['end'].astimezone(timezone.utc))}</pubDate>",
+        f"<category>{html.escape(reader)}</category>",
+        f"<description>{html.escape(body)}</description>",
+        "</item>",
+    ])
+
+
+@app.get("/feed.xml")
+def feed():
+    """RSS: recent recording sessions, newest first. ?reader=Name for one reader's.
+
+    A session's item appears with its first take and grows as more are added
+    (its guid stays the same), so feed readers show the latest version.
+    """
+    reader = reader_param()
+    activity = all_activity(reader)
+    lookup_cards({a.sid for a in activity if a.scope == "printing"}, {a.sid for a in activity if a.scope == "oracle"})
+    recent = sorted(sessions(activity), key=lambda s: s["end"], reverse=True)[:FEED_ITEMS]
+    base = request.host_url.rstrip("/")
+    who = next((s["reader"] for s in recent if s["reader"]), request.args.get("reader", "").strip()) if reader else ""
+    title = f"{SITE}: {who}" if reader else f"{SITE}: new recordings"
+    self_url = f"{base}/feed.xml" + (f"?reader={urllib.parse.quote(request.args.get('reader', '').strip())}" if reader else "")
+    xml = "".join([
+        '<?xml version="1.0" encoding="utf-8"?>\n',
+        '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel>',
+        f"<title>{html.escape(title)}</title>",
+        f"<link>{html.escape(base)}/</link>",
+        f"<description>{html.escape(SITE_DESCRIPTION)}</description>",
+        f'<atom:link href="{html.escape(self_url)}" rel="self" type="application/rss+xml"/>',
+        "<language>en</language>",
+        f"<lastBuildDate>{format_datetime(recent[0]['end'].astimezone(timezone.utc))}</lastBuildDate>" if recent else "",
+        *(feed_item(s, base) for s in recent),
+        "</channel></rss>\n",
+    ])
+    resp = Response(xml, mimetype="application/rss+xml")
+    resp.headers["Cache-Control"] = "public, max-age=300"
+    resp.set_etag(hashlib.sha256(xml.encode()).hexdigest()[:32])
+    return resp.make_conditional(request)
 
 
 # --- notes -------------------------------------------------------------------

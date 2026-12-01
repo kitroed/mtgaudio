@@ -6,6 +6,7 @@
   <meta name="description" content="Spoken readings of Magic cards, recorded piece by piece and shared across printings.">
   <title>MTG Card Readings</title>
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="alternate" type="application/rss+xml" title="MTG Card Readings: new recordings" href="/feed.xml">
 </head>
 <body class="locked">
   <header>
@@ -68,7 +69,8 @@
     </section>
 
     <section>
-      <h3>Library <button id="refresh" type="button" class="small" aria-label="Refresh library">↻</button></h3>
+      <h3>Library <button id="refresh" type="button" class="small" aria-label="Refresh library">↻</button>
+        <a id="feed-link" class="feed-link" href="/feed.xml" title="Recording activity as an RSS feed">RSS</a></h3>
       <div class="row library-filter">
         <label>Speaker <select id="library-reader"><option value="">Everyone</option></select></label>
         <span id="library-count" class="muted"></span>
