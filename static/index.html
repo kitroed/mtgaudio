@@ -69,12 +69,17 @@
     </section>
 
     <section>
-      <h3>Library <button id="refresh" type="button" class="small" aria-label="Refresh library">↻</button>
+      <h3>Recent activity <button id="refresh" type="button" class="small" aria-label="Refresh activity and library">↻</button>
         <a id="feed-link" class="feed-link" href="/feed.xml" title="Recording activity as an RSS feed">RSS</a></h3>
       <div class="row library-filter">
-        <label>Speaker <select id="library-reader"><option value="">Everyone</option></select></label>
-        <span id="library-count" class="muted"></span>
+        <label title="Show one reader's activity and cards">Speaker <select id="library-reader"><option value="">Everyone</option></select></label>
       </div>
+      <ul id="activity" class="list"></ul>
+      <button id="activity-more" type="button" class="small" hidden>Show more</button>
+    </section>
+
+    <section>
+      <h3>Library <span id="library-count" class="muted"></span></h3>
       <ul id="library" class="list"></ul>
     </section>
   </main>

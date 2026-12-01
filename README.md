@@ -213,10 +213,16 @@ readings are covered, such as `🎧 1/2` or `✓ 2/2`. Each face's card text
 counts as covered when all its pieces are recorded, or when a whole-card
 reading exists. Flavor text counts as covered by a shared reading of the same
 text. A non-English printing needs readings in its own language for its card
-text to count as covered. The **Library** lists every card with readings
-(shared phrases aren't listed). Its **Speaker** menu narrows it to the cards
-one reader recorded takes for, listing just their readings and counting their
-takes. Each printing has its own page at `/card/<scryfall-id>`, which is what
+text to count as covered.
+
+**Recent activity** lists recording sessions, newest first: who recorded what
+on which card, and when ("Bloodhunter Bat · Sean Lane · name, mana cost, type
+line, rules text (2 takes) · 12 minutes ago"). It's the same list as the
+[activity feed](#activity-feed), refreshes every minute while the page is
+open, and opens a card when clicked. Below it, the **Library** lists every card
+with readings, most recently changed first (shared phrases aren't listed). The
+**Speaker** menu narrows both to one reader: their sessions, and the cards they
+recorded takes for with just their readings and a count of their takes. Each printing has its own page at `/card/<scryfall-id>`, which is what
 the address bar shows while a card is open (older `/#<scryfall-id>` links
 still work).
 
@@ -359,8 +365,8 @@ Every audio URL is public, and you can link to it or embed it directly:
 ## Activity feed
 
 `/feed.xml` is an RSS feed of recent recording sessions, newest first, and
-`/feed.xml?reader=Name` is one reader's. The **RSS** link by the Library
-heading follows the Speaker filter. A session is one reader's takes on one
+`/feed.xml?reader=Name` is one reader's. The **RSS** link by the Recent
+activity heading follows the Speaker filter. A session is one reader's takes on one
 card, less than an hour apart, for example:
 
 > **Krenko, Mob Boss — Dylan Kreibaum**
@@ -391,6 +397,7 @@ preview.
 | POST | `/api/lookup` | body `{"ids": [...], "oracle_ids": [...], "phrases": {"en": [keys]}}` → `{"printings": {id: status}, "oracle": {oracle_id: status}, "phrases": {"en": {key: reading}}}` (only recorded phrases) |
 | GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
 | GET | `/feed.xml` | RSS feed of recent recording sessions; `?reader=Name` for one reader's |
+| GET | `/api/activity` | the same sessions as JSON, newest first: `[{id, card, where, image, printing, reader, what, takes, start, end}]`; `?reader=Name` for one reader's |
 | GET | `/api/readers` | everyone who has recorded a take, most takes first: `[{"reader", "takes"}]` |
 | GET | `/api/<scope>/<id>/audio/<key>` | the take that plays (`?reader=Name` to prefer a reader); supports Range requests, so players can seek |
 | GET | `/api/<scope>/<id>/audio/<key>/<take>` | one take |

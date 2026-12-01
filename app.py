@@ -1332,38 +1332,64 @@ def sessions(activity: list[Activity]) -> list[dict]:
     return found
 
 
-def feed_item(s: dict, base: str) -> str:
-    """One session as an RSS <item>."""
+def recent_sessions(reader: str = "", limit: int = FEED_ITEMS) -> list[dict]:
+    """The most recent sessions (only the reader's, given one in reader_key form), newest first."""
+    activity = all_activity(reader)
+    lookup_cards({a.sid for a in activity if a.scope == "printing"}, {a.sid for a in activity if a.scope == "oracle"})
+    return sorted(sessions(activity), key=lambda s: s["end"], reverse=True)[:limit]
+
+
+def session_view(s: dict) -> dict:
+    """What the feed and the page say about a session.
+
+    "card" is the card's name and "printing" a printing to open, both None for a
+    session of shared phrases only; "what" lists what was recorded, in reading order.
+    """
     takes = s["takes"]
-    reader = s["reader"] or "An unnamed reader"
     counts: dict[tuple[int, str], int] = {}
     for a in takes:
         counts[slot_of(a.key)] = counts.get(slot_of(a.key), 0) + 1
     order = list(SLOT_LABELS)
-    labels = [slot_label(*fs) + (f" ({n} takes)" if n > 1 else "")
-              for fs, n in sorted(counts.items(), key=lambda i: (i[0][0], order.index(i[0][1]) if i[0][1] in order else 99))]
-    what = names_list(labels)
+    what = [slot_label(*fs) + (f" ({n} takes)" if n > 1 else "")
+            for fs, n in sorted(counts.items(), key=lambda i: (i[0][0], order.index(i[0][1]) if i[0][1] in order else 99))]
     first = min(takes, key=lambda a: a.when)
-    if s["card"] is None:
-        title = f"Shared phrases — {reader}"
-        link, image = f"{base}/", None
-        text = f"{reader} recorded {what}, shared by every card with the same text."
-    else:
+    view = {
+        "id": f"{first.scope}:{first.sid}:{first.key}:{first.take}",  # stays the same as the session grows
+        "reader": s["reader"],
+        "what": what,
+        "takes": len(takes),
+        "start": s["start"].isoformat(),
+        "end": s["end"].isoformat(),
+        "card": None, "where": None, "image": None, "printing": None,
+    }
+    if s["card"] is not None:
         printing = next((a.sid for a in takes if a.scope == "printing"), None)
         info = CARD_INFO.get(printing or first.sid) or CARD_INFO.get(s["card"])
         summary = info["summary"] if info else {"name": s["card"], "where": None, "image": None}
-        link = f"{base}/card/{printing or info['id']}" if (printing or info) else f"{base}/"
-        image = summary["image"]
-        title = f"{summary['name']} — {reader}"
-        where = f" ({summary['where']})" if summary["where"] else ""
-        text = f"{reader} recorded the {what} for {summary['name']}{where}."
-    body = f"<p>{html.escape(text)}</p>" + (f'<p><img src="{html.escape(image)}" alt="" width="244"></p>' if image else "")
+        view.update(card=summary["name"], where=summary["where"], image=summary["image"],
+                    printing=printing or (info["id"] if info else None))
+    return view
+
+
+def feed_item(v: dict, base: str) -> str:
+    """One session (a session_view) as an RSS <item>."""
+    reader = v["reader"] or "An unnamed reader"
+    what = names_list(v["what"])
+    if v["card"] is None:
+        title = f"Shared phrases — {reader}"
+        text = f"{reader} recorded {what}, shared by every card with the same text."
+    else:
+        title = f"{v['card']} — {reader}"
+        where = f" ({v['where']})" if v["where"] else ""
+        text = f"{reader} recorded the {what} for {v['card']}{where}."
+    link = f"{base}/card/{v['printing']}" if v["printing"] else f"{base}/"
+    body = f"<p>{html.escape(text)}</p>" + (f'<p><img src="{html.escape(v["image"])}" alt="" width="244"></p>' if v["image"] else "")
     return "".join([
         "<item>",
         f"<title>{html.escape(title)}</title>",
         f"<link>{html.escape(link)}</link>",
-        f'<guid isPermaLink="false">mtg-audio:{first.scope}:{first.sid}:{first.key}:{first.take}</guid>',
-        f"<pubDate>{format_datetime(s['end'].astimezone(timezone.utc))}</pubDate>",
+        f'<guid isPermaLink="false">mtg-audio:{html.escape(v["id"])}</guid>',
+        f"<pubDate>{format_datetime(datetime.fromisoformat(v['end']).astimezone(timezone.utc))}</pubDate>",
         f"<category>{html.escape(reader)}</category>",
         f"<description>{html.escape(body)}</description>",
         "</item>",
@@ -1378,11 +1404,9 @@ def feed():
     (its guid stays the same), so feed readers show the latest version.
     """
     reader = reader_param()
-    activity = all_activity(reader)
-    lookup_cards({a.sid for a in activity if a.scope == "printing"}, {a.sid for a in activity if a.scope == "oracle"})
-    recent = sorted(sessions(activity), key=lambda s: s["end"], reverse=True)[:FEED_ITEMS]
+    recent = [session_view(s) for s in recent_sessions(reader)]
     base = request.host_url.rstrip("/")
-    who = next((s["reader"] for s in recent if s["reader"]), request.args.get("reader", "").strip()) if reader else ""
+    who = next((v["reader"] for v in recent if v["reader"]), request.args.get("reader", "").strip()) if reader else ""
     title = f"{SITE}: {who}" if reader else f"{SITE}: new recordings"
     self_url = f"{base}/feed.xml" + (f"?reader={urllib.parse.quote(request.args.get('reader', '').strip())}" if reader else "")
     xml = "".join([
@@ -1393,14 +1417,20 @@ def feed():
         f"<description>{html.escape(SITE_DESCRIPTION)}</description>",
         f'<atom:link href="{html.escape(self_url)}" rel="self" type="application/rss+xml"/>',
         "<language>en</language>",
-        f"<lastBuildDate>{format_datetime(recent[0]['end'].astimezone(timezone.utc))}</lastBuildDate>" if recent else "",
-        *(feed_item(s, base) for s in recent),
+        f"<lastBuildDate>{format_datetime(datetime.fromisoformat(recent[0]['end']).astimezone(timezone.utc))}</lastBuildDate>" if recent else "",
+        *(feed_item(v, base) for v in recent),
         "</channel></rss>\n",
     ])
     resp = Response(xml, mimetype="application/rss+xml")
     resp.headers["Cache-Control"] = "public, max-age=300"
     resp.set_etag(hashlib.sha256(xml.encode()).hexdigest()[:32])
     return resp.make_conditional(request)
+
+
+@app.get("/api/activity")
+def activity():
+    """The feed's recent sessions as JSON, newest first: [session_view, …]. ?reader=Name for one reader's."""
+    return [session_view(s) for s in recent_sessions(reader_param())], {"Cache-Control": "no-cache"}
 
 
 # --- notes -------------------------------------------------------------------

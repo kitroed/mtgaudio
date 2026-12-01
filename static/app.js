@@ -1146,8 +1146,59 @@ function renderLibrary() {
 
 function refreshLists() {
   guard(loadLibrary)();
+  guard(loadActivity)();
   guard(loadReaders)();
   if (current) loadPrints(current).catch(() => {});
+}
+
+// --- recent activity -------------------------------------------------------------------------
+
+// Recording sessions, newest first: one reader's takes on one card, less than an
+// hour apart (the same as the RSS feed). Follows the Speaker filter.
+const ACTIVITY_PAGE = 8;
+let activity = [];
+let activityShown = ACTIVITY_PAGE;
+
+async function loadActivity() {
+  const who = libraryReader;
+  const items = await api(`/api/activity${who ? `?reader=${encodeURIComponent(who)}` : ""}`);
+  if (who !== libraryReader) return;  // the filter changed while loading
+  activity = items;
+  renderActivity();
+}
+
+// "just now", "5 minutes ago", "yesterday", "3 days ago", then the date.
+function timeAgo(iso) {
+  const secs = (new Date(iso) - Date.now()) / 1000;
+  const fmt = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+  if (secs > -60) return "just now";
+  for (const [unit, size] of [["minute", 60], ["hour", 3600], ["day", 86400]]) {
+    const next = unit === "minute" ? 3600 : unit === "hour" ? 86400 : 7 * 86400;
+    if (-secs < next) return fmt.format(Math.round(secs / size), unit);
+  }
+  return new Date(iso).toLocaleDateString();
+}
+
+function renderActivity() {
+  const ul = $("activity");
+  if (!activity.length) {
+    ul.replaceChildren(el("li", { class: "muted" }, libraryReader ? `No recordings by ${libraryReader} yet.` : "Nothing recorded yet."));
+    $("activity-more").hidden = true;
+    return;
+  }
+  ul.replaceChildren(...activity.slice(0, activityShown).map((a) => el("li", {},
+    el("button", {
+      type: "button",
+      disabled: !a.printing,
+      title: a.where ?? "",
+      onclick: guard(async () => show(cardCache.get(a.printing) ?? remember(await resolve({ id: a.printing })))),
+    },
+      el("span", { class: "name" }, a.card ?? "Shared phrases"),
+      el("span", { class: "meta" }, `${a.reader || "Unnamed reader"} · ${a.what.join(", ")}`),
+      el("time", { class: "when muted", datetime: a.end, title: new Date(a.end).toLocaleString() }, timeAgo(a.end)),
+    ),
+  )));
+  $("activity-more").hidden = activity.length <= activityShown;
 }
 
 // --- preferred voice -------------------------------------------------------------------------
@@ -1210,6 +1261,8 @@ $("library-reader").addEventListener("change", () => {
   if (libraryReader) localStorage.setItem("libraryReader", libraryReader);
   else localStorage.removeItem("libraryReader");
   renderLibrary();
+  activityShown = ACTIVITY_PAGE;
+  guard(loadActivity)();
 });
 
 $("voice").addEventListener("change", () => {
@@ -1285,7 +1338,10 @@ $("notes").addEventListener("keydown", (e) => {
     guard(saveNotes)();
   }
 });
-$("refresh").addEventListener("click", guard(loadLibrary));
+$("refresh").addEventListener("click", () => { guard(loadLibrary)(); guard(loadActivity)(); });
+$("activity-more").addEventListener("click", () => { activityShown += ACTIVITY_PAGE; renderActivity(); });
+// Keep the list current while the page is open, and its "5 minutes ago"s true.
+setInterval(() => { if (document.visibilityState === "visible") guard(loadActivity)(); }, 60_000);
 
 // The title goes back to the start: no card open, take lists collapsed, scrolled
 // to the top. In-page, so the library and settings don't reload; a modified click
@@ -1324,6 +1380,7 @@ window.addEventListener("beforeunload", (e) => {
 
 guard(loadSettings)();
 guard(loadLibrary)();
+guard(loadActivity)();
 guard(loadReaders)();
 // /card/<id>, or an older #<id> link.
 const initial = (location.pathname.match(/^\/card\/([^/]+)$/)?.[1] ?? location.hash.slice(1)).match(UUID_EXACT);
