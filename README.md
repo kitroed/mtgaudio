@@ -203,12 +203,17 @@ saved, so pieces sound alike alone and joined into a whole card:
   feed. Right after recording one, the page offers to delete it; otherwise it
   shows "No voice?" in the takes list.
 
-What was done is saved with the take, under `"processing"`: its measured
-loudness, the levelling and make-up gains, the limiter's ceiling, what was
-trimmed, its original length, how loud its loud parts are, whether it's
-blank, and the finished file's loudness and true peak (`"output"`). The
-original upload is always kept, so processing can be redone with different
-settings.
+What was done is saved with the take, under `"processing"` (and served at
+`/api/<scope>/<id>/audio/<key>/<take>/info`): its measured loudness, the
+levelling gain, its loudness after the compressor, the make-up gain, the
+limiter's ceiling, what was trimmed, its original length, how loud its loud
+parts are, whether it's blank, and the finished file's loudness and true peak
+(`"output"`). `"passes"` lists each encode's make-up gain, ceiling and result;
+`"stop"` says why they ended: `target`, `squash` (more gain would only have
+gone into the limiter, so it backed off), `cap` (make-up gain at its +12 dB
+limit), `silent`, or `passes` (ran out of tries). `"settings"` records the
+settings used, including the ffmpeg version. The original upload is always
+kept, so processing can be redone with different settings.
 
 ### Takes and voices
 
@@ -449,6 +454,7 @@ preview.
 | GET | `/api/readers` | everyone who has recorded a take, most takes first: `[{"reader", "takes"}]` |
 | GET | `/api/<scope>/<id>/audio/<key>` | the take that plays (`?reader=Name` to prefer a reader); supports Range requests, so players can seek |
 | GET | `/api/<scope>/<id>/audio/<key>/<take>` | one take |
+| GET | `/api/<scope>/<id>/audio/<key>/<take>/info` | one take's details, with how it was processed (`processing`) |
 | GET | `/api/printing/<id>/printed?set=<code>` | an English printing's printed wording from MTGJSON: `{"faces": [{"text", "type"}, …]}` |
 | GET | `/api/printing/<id>/play/<face>-<slot>` | 302 to the audio this printing plays: `text` (whole card), `all` (whole card, then flavor text), a piece, or `flavor`. `?reader=Name` prefers that reader's takes |
 | GET | `/api/joined/<id>` | a whole card joined from its pieces (immutable) |

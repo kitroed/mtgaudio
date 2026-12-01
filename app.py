@@ -374,6 +374,25 @@ NO_VOICE_LUFS = -50.0     # a take whose loud parts are quieter than this has no
 MONO = "aresample=48000,aformat=channel_layouts=mono"  # measure what's played: mono
 
 
+@lru_cache(maxsize=None)
+def ffmpeg_version() -> str | None:
+    if not FFMPEG:
+        return None
+    out = subprocess.run([FFMPEG, "-version"], capture_output=True, timeout=30).stdout.decode(errors="replace")
+    return m[1] if (m := re.match(r"ffmpeg version (\S+)", out)) else None
+
+
+def process_settings() -> dict:
+    """The settings a take is processed with, saved with it so it's clear later what was done."""
+    return {
+        "ffmpeg": ffmpeg_version(), "target_lufs": TARGET_LUFS, "ceiling_dbtp": CEILING_DBTP,
+        "pre_lufs": PRE_LUFS, "max_gain_db": MAX_GAIN_DB, "max_makeup_db": MAX_MAKEUP_DB,
+        "compressor": COMPRESSOR, "tolerance_lu": LOUDNESS_TOLERANCE, "max_passes": MAX_PASSES,
+        "min_response": MIN_RESPONSE, "silence_db": SILENCE_DB, "keep": [KEEP_BEFORE, KEEP_AFTER],
+        "min_speech": MIN_SPEECH, "no_voice_lufs": NO_VOICE_LUFS, "mp3": " ".join(MP3_ARGS),
+    }
+
+
 def ffmpeg_log(src: Path, graph: str) -> str:
     """Run src through a filter graph, discarding the audio; returns ffmpeg's log."""
     return subprocess.run(
@@ -435,8 +454,12 @@ def limiter(ceiling_db: float) -> str:
 def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
     """Level, trim, compress and encode a take as MP3 (see PROCESS_VERSION).
 
-    Returns (mp3, info): level_and_trim()'s info plus "makeup_db", "ceiling_db"
-    (the limiter's) and "output": {"loudness", "true_peak"} of the finished MP3.
+    Returns (mp3, info): level_and_trim()'s info plus "compressed_loudness" (after
+    the compressor, before make-up gain), "makeup_db", "ceiling_db" (the limiter's),
+    "output": {"loudness", "true_peak"} of the finished MP3, "passes" (each encode's
+    make-up gain, ceiling and result), "stop" (why the passes ended: "target",
+    "squash" (more gain would only have gone into the limiter), "cap" (at
+    MAX_MAKEUP_DB), "silent", or "passes" (ran out)) and "settings" (process_settings()).
     Raises CalledProcessError/TimeoutExpired on bad input.
     """
     with tempfile.TemporaryDirectory(dir=workdir, prefix=".tmp-") as tmp:
@@ -446,13 +469,14 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
         trim = f"atrim=start={info['trim'][0]}:end={info['trim'][1]},asetpts=PTS-STARTPTS," if info["trim"] else ""
         chain = f"{MONO},{trim}volume={info['gain_db']}dB"
         sound = info["loudness"] is not None
-        makeup, ceiling = 0.0, CEILING_DBTP
+        makeup, ceiling, compressed = 0.0, CEILING_DBTP, None
         if sound:
             chain += f",{COMPRESSOR}"
             compressed, _, _ = measure_loudness(src, chain)
             makeup = min(TARGET_LUFS - compressed, MAX_MAKEUP_DB) if compressed is not None else 0.0
-        tried = []       # (make-up gain, loudness it gave), each pass
-        settled = False  # the loudness is as close as it'll get without squashing
+        passes = []    # {"makeup_db", "ceiling_db", "loudness", "true_peak"}, each encode
+        settled = None  # why the loudness is as close as it'll get: "squash" or "cap"
+        stop = "passes"
         for _ in range(MAX_PASSES):
             subprocess.run(
                 [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
@@ -460,30 +484,38 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
                 check=True, capture_output=True, timeout=FFMPEG_TIMEOUT,
             )
             loudness, peak, _ = measure_loudness(out)
-            tried.append((makeup, loudness))
-            loud_ok = settled or not sound or loudness is None or abs(TARGET_LUFS - loudness) <= LOUDNESS_TOLERANCE
+            passes.append({"makeup_db": round(makeup, 2), "ceiling_db": round(ceiling, 2),
+                           "loudness": loudness, "true_peak": peak})
+            silent = not sound or loudness is None
+            loud_ok = settled or silent or abs(TARGET_LUFS - loudness) <= LOUDNESS_TOLERANCE
             peak_ok = peak is None or peak <= CEILING_DBTP + 0.05
             if loud_ok and peak_ok:
+                stop = settled or ("silent" if silent else "target")
                 break
             if not peak_ok:
                 ceiling -= peak - CEILING_DBTP  # the encoder overshot: lower the limiter by as much
             if loud_ok:
                 continue
             slope = 1.0  # loudness gained per dB of make-up gain
-            if len(tried) >= 2 and (dm := tried[-1][0] - tried[-2][0]):
-                slope = (tried[-1][1] - tried[-2][1]) / dm
+            if len(passes) >= 2 and (dm := passes[-1]["makeup_db"] - passes[-2]["makeup_db"]):
+                slope = (passes[-1]["loudness"] - passes[-2]["loudness"]) / dm
             if loudness < TARGET_LUFS and slope < MIN_RESPONSE:
-                makeup, settled = tried[-2][0], True  # back off to the last gain that mostly got through
+                makeup, settled = passes[-2]["makeup_db"], "squash"  # back off to the last gain that mostly got through
             elif loudness < TARGET_LUFS and makeup >= MAX_MAKEUP_DB:
-                settled = True
+                settled = "cap"
                 if peak_ok:
+                    stop = settled
                     break
             else:
                 # The limiter absorbs part of any boost, so step by the measured response.
                 makeup = min(makeup + (TARGET_LUFS - loudness) / max(slope, MIN_RESPONSE), MAX_MAKEUP_DB)
+        info["compressed_loudness"] = compressed
         info["makeup_db"] = round(makeup, 2)
         info["ceiling_db"] = round(ceiling, 2)
         info["output"] = {"loudness": loudness, "true_peak": peak}
+        info["passes"] = passes
+        info["stop"] = stop
+        info["settings"] = process_settings()
         return out.read_bytes(), info
 
 
@@ -762,6 +794,17 @@ def get_take(scope, sid, key, take):
     if not found:
         abort(404, description="no such take")
     return send_take(found)
+
+
+@app.get(f"/api/{SCOPE}/<sid>/audio/<key>/<take>/info")
+def get_take_info(scope, sid, key, take):
+    """A take's details, with how its audio was processed ("processing", see process_audio)."""
+    sid, key, take = valid_sid(scope, sid), valid_key(scope, key), valid_take(take)
+    slot = load_slot(slot_dir(scope, sid, key))
+    found = next((t for t in slot.takes if t.id == take), None) if slot else None
+    if not found:
+        abort(404, description="no such take")
+    return {**found.info(), "processing": found.meta.get("processing")}
 
 
 @app.put(f"/api/{SCOPE}/<sid>/audio/<key>")
@@ -1313,6 +1356,8 @@ def normalize_takes(dry_run, force):
                     result = f" -> {out['loudness']:.1f} LUFS" if out["loudness"] is not None else " -> silent"
                     if out["true_peak"] is not None:
                         result += f", peak {out['true_peak']:+.1f} dBTP"
+                    if info["stop"] not in ("target", "silent"):
+                        result += f" ({info['stop']}, {len(info['passes'])} passes)"
                 print(f"{'would process' if dry_run else 'processed   '} {where}: {loud}, {gain}, {cut}{result}{warn}")
     if done and not dry_run:
         shutil.rmtree(JOINED, ignore_errors=True)  # cached whole cards used the old files
