@@ -212,10 +212,27 @@ function defaultTake(reading) {
   return reading.takes.find((t) => t.take === reading.chosen) ?? reading.takes[0];
 }
 
-function pickTake(reading) {
+// The take a slot plays here: the preferred voice's, else the card's main voice's
+// (see faceMain), else the chosen one, else the newest. Mirrors Slot.pick in app.py.
+function pickTake(reading, main = "") {
   if (!reading) return null;
-  const mine = voice ? reading.takes.filter((t) => readerKey(t.reader) === readerKey(voice)) : [];
-  return mine.find((t) => t.take === reading.chosen) ?? mine[0] ?? defaultTake(reading);
+  const by = (who) => {
+    const mine = who ? reading.takes.filter((t) => readerKey(t.reader) === readerKey(who)) : [];
+    return mine.find((t) => t.take === reading.chosen) ?? mine[0];
+  };
+  return by(voice) ?? by(main) ?? defaultTake(reading);
+}
+
+// Whose voice face i's text is mainly in: the reader of the rules text that plays,
+// else of the name, else of the first recorded piece, else of a whole-card take.
+// Every slot of the face, shared phrases and flavor included, prefers this reader
+// after the preferred voice, so the card sounds like one person. Mirrors
+// face_main_voice() in app.py.
+function faceMain(card, face, i) {
+  const st = { printings: { [card.id]: printingStatus }, oracle: oracleStatus, phrases: phraseStatus };
+  const fr = faceReadings(card, face, i, st);
+  const r = fr.pieces.rules ?? fr.pieces.name ?? Object.values(fr.pieces).find(Boolean) ?? fr.ownWhole ?? fr.sharedWhole;
+  return r ? readerKey(defaultTake(r).reader) : "";
 }
 
 // "?reader=…" for links that should play the listener's preferred voice.
@@ -551,6 +568,7 @@ function renderCardText(card, face, i) {
     fr.sharedWhole && { scope: "oracle", id: oref.oid, key: oref.key, label: "Whole card, shared", reading: fr.sharedWhole, checkStale: true },
   ].filter(Boolean).map((slot) => renderSlot({
     ...slot,
+    main: faceMain(card, face, i),
     sub: "One take of the whole card, from before pieces · "
       + (fr.complete ? "superseded by the pieces" : "plays until every piece is recorded"),
     text: slot.reading.text ?? textScript(face, slot.scope === "printing"),
@@ -615,7 +633,7 @@ function hashString(str) {
 }
 
 function renderPiece(card, face, i, piece, text) {
-  if (PHRASE_KINDS.includes(piece)) return renderPhrase(card, face, piece, text);
+  if (PHRASE_KINDS.includes(piece)) return renderPhrase(card, face, i, piece, text);
   if (piece === "rules") return renderRules(card, face, i, text);
   // The name: shared by every printing in English, per printing in other languages.
   const oref = oracleRef(card, face, i);
@@ -624,11 +642,13 @@ function renderPiece(card, face, i, piece, text) {
   const sharedOk = card.lang === "en" && oref;
   return el("div", { class: "piece" },
     sharedOk ? renderSlot({
+      main: faceMain(card, face, i),
       scope: "oracle", id: oref.oid, key: `${j}-name`, label: PIECE_LABELS.name,
       sub: `Shared by ${sharedAudience()}`,
       text, reading: oracleStatus[oref.oid]?.readings[`${j}-name`], checkStale: true, compact: true,
     }) : null,
     own || !sharedOk ? renderSlot({
+      main: faceMain(card, face, i),
       scope: "printing", id: card.id, key: `${i}-name`,
       label: sharedOk ? `${PIECE_LABELS.name}, this printing only` : PIECE_LABELS.name,
       sub: sharedOk ? "Plays instead of the shared reading" : `This printing only (${card.lang})`,
@@ -645,9 +665,10 @@ const PHRASE_SHARED = {
   defense: "Shared by every card with this defense",
 };
 
-function renderPhrase(card, face, piece, text) {
+function renderPhrase(card, face, i, piece, text) {
   const ref = phraseRefs(card, face)[piece];
   return el("div", { class: "piece" }, renderSlot({
+    main: faceMain(card, face, i),
     scope: "phrase", id: ref.lang, key: ref.key, label: PIECE_LABELS[piece],
     sub: PHRASE_SHARED[piece] + (ref.lang !== "en" ? `, in this language (${ref.lang})` : ""),
     text, reading: phraseStatus[ref.lang]?.[ref.key], compact: true,
@@ -672,6 +693,7 @@ function renderRules(card, face, i, text) {
 
   return el("div", { class: "piece" },
     oref && en ? renderSlot({
+      main: faceMain(card, face, i),
       scope: "oracle",
       id: oref.oid,
       key: sharedKey,
@@ -685,6 +707,7 @@ function renderRules(card, face, i, text) {
       caution: mismatch && `${mismatch}\n\nThis records the shared Oracle reading, which plays for every printing. To record the printed card, use “this printing only” instead.\n\nRecord the shared reading?`,
     }) : null,
     showOwn ? renderSlot({
+      main: faceMain(card, face, i),
       scope: "printing",
       id: card.id,
       key: ownKey,
@@ -745,6 +768,7 @@ function renderFlavor(card, face, i) {
     ),
     own && shared ? el("p", { class: "caption muted" }, "This printing plays its own reading.") : null,
     fref ? renderSlot({
+      main: faceMain(card, face, i),
       scope: "oracle",
       id: fref.oid,
       key: fref.key,
@@ -757,6 +781,7 @@ function renderFlavor(card, face, i) {
       flavor: true,
     }) : null,
     showOwn ? renderSlot({
+      main: faceMain(card, face, i),
       scope: "printing",
       id: card.id,
       key: ownKey,
@@ -774,11 +799,11 @@ function renderFlavor(card, face, i) {
   );
 }
 
-function renderSlot({ scope, id, key, label, sub, text, reading, editable, checkStale, flavor, note, caution, compact }) {
+function renderSlot({ scope, id, key, label, sub, text, reading, editable, checkStale, flavor, note, caution, compact, main }) {
   editable = editable && canEdit();
   const slotId = `${scope}-${id}-${key}`;
   const isRec = recording?.slotId === slotId;
-  const take = pickTake(reading);  // what this page plays for the slot
+  const take = pickTake(reading, main);  // what this page plays for the slot
   const stale = checkStale && take?.text != null && !sameText(take.text, text);
   const credit = take && [
     take.reader && `Read by ${take.reader}`,
@@ -853,7 +878,8 @@ function renderTakes(slot, playing) {
       el("div", { class: "take-head" },
         el("span", { title: localTime(t.recorded_at, true) }, [t.reader || "Unnamed reader", localTime(t.recorded_at), t.license].filter(Boolean).join(" · ")),
         t === def ? el("span", { class: "badge" }, reading.chosen ? "Chosen" : n > 1 ? "Newest, plays" : "Plays") : null,
-        t === playing && t !== def ? el("span", { class: "badge" }, "Your preferred voice") : null,
+        t === playing && t !== def ? el("span", { class: "badge" },
+          voice && readerKey(t.reader) === readerKey(voice) ? "Your preferred voice" : "Matches this card's voice") : null,
       ),
       el("audio", { controls: true, preload: "none", "aria-label": `Take by ${t.reader || "unnamed reader"}`, src: takeUrl(slot.scope, slot.id, slot.key, t) }),
       el("div", { class: "row edit-only" },

@@ -33,6 +33,8 @@ Each slot folder holds takes, possibly by different readers:
 
 A slot plays its chosen take, else its newest. A listener can prefer a reader
 (?reader=Name on play and audio links): their take wins wherever they recorded one.
+On a card, every slot (shared phrases and flavor included) then prefers the card's
+main voice, the reader of its rules text, so the card sounds like one person.
 
 Card-scope keys are "<face>-<slot>": face is the index into Scryfall's
 card_faces (0 for single-faced cards). Hashed keys (flavor and phrases) come
@@ -258,8 +260,12 @@ class Slot:
         mine = [t for t in self.takes if reader and t.reader == reader]
         return next((t for t in mine if t.id == self.chosen), mine[0] if mine else None)
 
-    def pick(self, reader: str = "") -> Take:
-        return self.by(reader) or self.default()
+    def pick(self, reader: str = "", main: str = "") -> Take:
+        """The preferred reader's take, else the card's main voice's (see face_main_voice), else default()."""
+        return self.by(reader) or self.by(main) or self.default()
+
+    def readers(self) -> set[str]:
+        return {t.reader for t in self.takes}
 
     def info(self) -> dict:
         """The default take's details at the top level, plus every take."""
@@ -922,22 +928,39 @@ def joined_audio(paths: list[Path], gaps: list[float]) -> str:
     return digest
 
 
+def main_voice(slots: dict[str, Slot]) -> str:
+    """Whose voice a card's text is mainly in: the reader of the rules text that plays,
+    else of the name, else of the first recorded piece. slots holds recorded pieces only."""
+    slot = slots.get("rules") or slots.get("name") or next(iter(slots.values()))
+    return slot.default().reader
+
+
+def face_main_voice(refs: dict) -> str:
+    """main_voice() of a face's recorded pieces, else the reader of its one-take
+    whole-card reading, else "". Every slot of the face prefers this reader's take
+    (after the listener's preferred reader), so shared clips match the card."""
+    hits = {piece: hit[1] for piece, cands in refs["pieces"] if (hit := find_slot(cands))}
+    if hits:
+        return main_voice(hits)
+    hit = find_slot(refs["whole"])
+    return hit[1].default().reader if hit else ""
+
+
 def one_voice(slots: dict[str, Slot], reader: str = "") -> list[Take]:
     """A take for each piece, all by one reader when someone has recorded every piece.
 
-    Tries the preferred reader first, then whoever reads the rules text that
-    plays, then the readers of the other pieces that play, then anyone. If no one
-    has read every piece, each piece plays its own pick (mixed voices).
+    Tries the preferred reader first, then the main voice (see main_voice), then
+    the readers of the other pieces that play, then anyone. If no one has read
+    every piece, each piece plays the preferred reader's take, else the main
+    voice's, else its usual one, so the voices mix as little as they can.
     """
-    order = [reader]
-    if "rules" in slots:
-        order.append(slots["rules"].default().reader)
-    order += [s.default().reader for s in slots.values()]
+    main = main_voice(slots)
+    order = [reader, main] + [s.default().reader for s in slots.values()]
     order += sorted({t.reader for s in slots.values() for t in s.takes})
     for voice in dict.fromkeys(order):  # unique, in order
         if voice and all(s.by(voice) for s in slots.values()):
             return [s.by(voice) for s in slots.values()]
-    return [s.pick(reader) for s in slots.values()]
+    return [s.pick(reader, main) for s in slots.values()]
 
 
 Item = tuple[Ref, Take]  # a take, and the slot it's in
@@ -953,7 +976,7 @@ def card_text(refs: dict, reader: str = "") -> tuple[list[Item], Item | None]:
     """
     own, shared = find_slot(refs["whole"][:1]), find_slot(refs["whole"][1:])
     single = own or shared
-    single_item = (single[0], single[1].pick(reader)) if single else None
+    single_item = (single[0], single[1].pick(reader, face_main_voice(refs))) if single else None
     hits = {piece: find_slot(cands) for piece, cands in refs["pieces"]}
     complete = FFMPEG and hits and all(hits.values())
     rules_own = hits.get("rules") is None or hits["rules"][0][0] == "printing"
@@ -966,19 +989,17 @@ def card_text(refs: dict, reader: str = "") -> tuple[list[Item], Item | None]:
 def card_and_flavor(refs: dict, reader: str = "") -> tuple[list[Item], list[float], Item | None]:
     """The card text, then the flavor text after a longer pause: (items, gaps, fallback).
 
-    The flavor take is the preferred reader's if they recorded one, else the card
-    text's reader's (when one person read it all), else the slot's usual take.
+    The flavor take is the preferred reader's if they recorded one, else the
+    card's main voice's (see face_main_voice), else the slot's usual take.
     Either part may be missing; then it's just the other.
     """
     items, fallback = card_text(refs, reader)
     gaps = [JOIN_GAP] * max(len(items) - 1, 0)
-    voices = {take.reader for _, take in items}
-    voice = voices.pop() if len(voices) == 1 else ""
     if hit := find_slot(refs["flavor"]):
         ref, slot = hit
         if items:
             gaps.append(FLAVOR_GAP)
-        items.append((ref, slot.by(reader) or slot.by(voice) or slot.default()))
+        items.append((ref, slot.pick(reader, face_main_voice(refs))))
     return items, gaps, fallback
 
 
@@ -1018,7 +1039,8 @@ def play(sid, key):
     the whole card then its flavor text (see card_and_flavor), "flavor", or one piece
     ("name", "cost", "type", "rules", "pt", "loyalty", "defense").
     The printing's own reading wins; otherwise the shared one. Within a slot,
-    ?reader=<name> prefers that reader's take; otherwise the chosen, else newest.
+    ?reader=<name> prefers that reader's take; then the card's main voice's (see
+    face_main_voice); then the chosen, else the newest.
     """
     sid, reader = valid_id(sid), reader_param()
     if not (m := PLAY_KEY_RE.fullmatch(key)):
@@ -1026,8 +1048,9 @@ def play(sid, key):
     face, slot = int(m[1]), m[2]
     if slot not in ("text", "all") and KEY_RES["printing"].fullmatch(key):
         own = ("printing", sid, key)
-        if hit := find_slot([own]):
-            return take_redirect(own, hit[1].pick(reader))  # no Scryfall needed
+        # With one reader, the card's main voice can't change which take plays: no Scryfall needed.
+        if (hit := find_slot([own])) and len(hit[1].readers()) <= 1:
+            return take_redirect(own, hit[1].pick(reader))
     try:
         refs = printing_refs(sid)
     except urllib.error.HTTPError as e:
@@ -1045,7 +1068,7 @@ def play(sid, key):
         return play_items(*card_and_flavor(refs[face], reader))
     candidates = {"flavor": refs[face]["flavor"], **dict(refs[face]["pieces"])}
     if hit := find_slot(candidates.get(slot, [])):
-        return take_redirect(hit[0], hit[1].pick(reader))
+        return take_redirect(hit[0], hit[1].pick(reader, face_main_voice(refs[face])))
     abort(404, description="no reading recorded")
 
 

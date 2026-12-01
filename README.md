@@ -208,11 +208,19 @@ the one that plays, **Let the newest play** undoes that, and **Delete**
 removes one take. Recording a new take doesn't change a choice someone has
 made, so a chosen take keeps playing until someone picks another.
 
+On a card, takes follow the card's **main voice**: whoever reads the rules
+text that plays (or, before that's recorded, the name). Every slot on the
+card, including shared phrases like the mana cost and type line and the
+flavor text, plays the main voice's take when they've recorded one, even where
+another take was chosen, so the card sounds like one person. Slots they
+haven't recorded play their chosen (or newest) take. The take list marks a
+take picked this way "Matches this card's voice". The same shared phrase can
+therefore play in different voices on different cards.
+
 The **Whole card** player joins the pieces in one voice when it can: if one
-reader has recorded every piece, all of that reader's takes are used, even
-where another reader's take was chosen. It tries the reader of the rules text
-that plays first. If no single reader has recorded every piece, each piece
-plays its own take, so the voices mix.
+reader has recorded every piece, all of that reader's takes are used, trying
+the main voice first. Otherwise the main voice reads every piece they've
+recorded and the gaps are filled in by others.
 
 **Preferred voice**, at the top of the page, is for listeners and needs no
 password. Pick a reader, and every slot they've recorded plays their take,
@@ -329,13 +337,13 @@ For face `i` of a printing:
   wording.
 - **The whole card with its flavor text:** the whole card as above, a
   one-second pause, then the flavor text. The flavor take is the preferred
-  reader's if there is one, otherwise the same reader as the card text when
-  one person read it all, otherwise the flavor slot's usual take. If either
+  reader's if there is one, otherwise the card's main voice's, otherwise the
+  flavor slot's usual take. If either
   part isn't recorded yet, it plays just the other.
 
 Within the slot that plays, the take is the preferred reader's if a
-`?reader=` is given and they recorded one, else the chosen take, else the
-newest. Joined whole cards use one voice where they can (see
+`?reader=` is given and they recorded one, else the card's main voice's, else
+the chosen take, else the newest. Joined whole cards use one voice where they can (see
 [Takes and voices](#takes-and-voices)).
 
 The server applies these rules for you:
