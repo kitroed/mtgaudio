@@ -1072,6 +1072,46 @@ def share_flavor(dry_run):
             prune(folder)
 
 
+@app.cli.command("rename-reader")
+@click.argument("old")
+@click.argument("new")
+@click.option("--dry-run", is_flag=True, help="Only say what would change.")
+def rename_reader(old, new, dry_run):
+    """Change a reader's name on every take they recorded, and on takes they chose.
+
+    OLD matches ignoring case and spacing. If NEW already has takes, the two
+    merge. Each renamed take keeps its first name in "renamed_from", and files
+    keep their modification times, so the Library's order doesn't change.
+    Run in the container: docker exec mtg_audio flask --app app rename-reader "Old" "New"
+    """
+    new = " ".join(new.split())
+    if not reader_key(old) or not new:
+        sys.exit("both names are needed")
+    if len(new) > META_LIMITS["reader"]:
+        sys.exit("the new name is too long")
+    counts = {"reader": 0, "by": 0}
+    for scope in SCOPE_DIRS:
+        for folder in slot_folders(scope):
+            for path in sorted(folder.glob("*.json")):
+                field = "by" if path.name == CHOSEN else "reader" if TAKE_RE.fullmatch(path.stem) else None
+                meta = read_meta(path) if field else {}
+                name = meta.get(field) or ""
+                if not field or reader_key(name) != reader_key(old) or name == new:
+                    continue
+                counts[field] += 1
+                print(f"{'would rename' if dry_run else 'renamed    '} {path.relative_to(DATA)} ({field}): {name!r} -> {new!r}")
+                if dry_run:
+                    continue
+                if field == "reader":
+                    meta.setdefault("renamed_from", name)  # the original credit, through any later renames
+                meta[field] = new
+                st = path.stat()
+                atomic_write(path, json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    verb = "to rename" if dry_run else "renamed"
+    print(f"{counts['reader']} take{'s' * (counts['reader'] != 1)} and {counts['by']} choice{'s' * (counts['by'] != 1)} {verb}")
+
+
 # --- notes -------------------------------------------------------------------
 
 @app.get(f"/api/{CARD_SCOPE}/<sid>/notes")

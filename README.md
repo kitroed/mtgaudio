@@ -100,6 +100,19 @@ A take moves only if it was recorded from the printing's current flavor
 text. It joins any takes already in the shared slot. The rest stay as
 printing-only takes.
 
+To change a reader's name on everything they've recorded (and on the takes
+they chose), run:
+
+```sh
+docker exec mtg_audio flask --app app rename-reader "Sean" "Sean Lane" --dry-run
+docker exec mtg_audio flask --app app rename-reader "Sean" "Sean Lane"
+```
+
+The old name matches regardless of case and spacing. If the new name already
+has takes, the two merge. Each renamed take keeps its original credit in
+`renamed_from`. Links with `?reader=` and browsers that remembered the old
+name in a menu fall back to the usual takes.
+
 ## Recording
 
 1. Find a printing by pasting any of these into the search box:
