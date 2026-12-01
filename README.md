@@ -183,18 +183,25 @@ name in a menu fall back to the usual takes.
 Readers, rooms and microphones differ, so every take is processed when it's
 saved, so pieces sound alike alone and joined into a whole card:
 
-- **Levelled** to −18 LUFS, a common loudness for speech, with a single gain
-  for the whole take (no pumping on short clips). Boosts stop at +20 dB, so a
-  near-silent take doesn't turn into loud hiss, and a limiter keeps peaks
-  below about −2 dBFS.
 - **Trimmed:** silence at the start and end is cut, keeping 0.15 s before the
   speech and 0.25 s after, so the pauses between joined pieces are even.
-  Silence is judged after levelling. If less than 0.3 s of sound is found
-  (or a noisy recording never goes quiet), nothing is trimmed.
+  Silence is judged after levelling to −18 LUFS. If less than 0.3 s of sound
+  is found (or a noisy recording never goes quiet), nothing is trimmed.
+- **Levelled** to −18 LUFS with one gain for the whole take. Boosts stop at
+  +20 dB, so a near-silent take doesn't turn into loud hiss.
+- **Lightly compressed:** a fast 3:1 compressor above −12 dBFS takes about
+  3 dB off the loudest syllables.
+- **Brought up to −15 LUFS**, with a limiter at −0.1 dBFS that's only there
+  to stop clipping. The finished MP3 is measured, and the take is re-encoded
+  if it missed the loudness by more than 0.3 LU (with the gain corrected), or
+  if the encoder pushed a peak over −0.1 dBTP (with the limiter lowered by as
+  much, for that take only).
 
 What was done is saved with the take, under `"processing"`: its measured
-loudness, the gain, what was trimmed and its original length. The original
-upload is always kept, so processing can be redone with different settings.
+loudness, the levelling and make-up gains, the limiter's ceiling, what was
+trimmed, its original length, and the finished file's loudness and true peak (`"output"`). The
+original upload is always kept, so processing can be redone with different
+settings.
 
 ### Takes and voices
 

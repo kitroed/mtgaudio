@@ -337,11 +337,24 @@ def source_files(folder: Path, key: str) -> list[Path]:
 # Every take is levelled and trimmed as it's saved, so pieces by different readers
 # and microphones sound alike, alone or joined. Bump PROCESS_VERSION when this
 # changes; `flask normalize` reprocesses older takes from their originals.
-PROCESS_VERSION = 1
-TARGET_LUFS = -18.0       # spoken-word loudness
-MAX_GAIN_DB = 20.0        # so a near-silent take doesn't become loud hiss
-PEAK_LIMIT = 0.79         # about -2 dBFS: the limiter's ceiling after the gain
-SILENCE_DB = -45          # after levelling, quieter than this counts as silence
+#
+# The chain: mono, trim the silence, level to PRE_LUFS, a light compressor that takes
+# a few dB off the loudest syllables, then make-up gain to TARGET_LUFS and a limiter
+# that only stops clipping. The finished MP3 is measured, and the make-up gain (and,
+# if the encoder pushed a peak over the ceiling, the limiter) corrected and the take
+# re-encoded until it lands on the target.
+PROCESS_VERSION = 2
+TARGET_LUFS = -15.0       # finished loudness
+CEILING_DBTP = -0.1       # finished peak: the limiter is there to stop clipping, not to add loudness
+PRE_LUFS = -18.0          # level going into the compressor, so its threshold means the same for every take
+MAX_GAIN_DB = 20.0        # most the levelling boosts, so a near-silent take doesn't become loud hiss
+MAX_MAKEUP_DB = 12.0      # most the make-up gain adds on top
+COMPRESSOR = "acompressor=threshold=0.2512:ratio=3:attack=2:release=80:knee=4:detection=peak"  # -12 dBFS, 3:1
+LOUDNESS_TOLERANCE = 0.3  # LU either side of the target that's close enough
+MAX_PASSES = 5            # encodes to try reaching it
+MIN_RESPONSE = 0.5        # if a boost raises the loudness by less than this share of it,
+                          # the limiter is absorbing the rest: stop rather than squash
+SILENCE_DB = -45          # at PRE_LUFS, quieter than this counts as silence
 KEEP_BEFORE, KEEP_AFTER = 0.15, 0.25  # seconds of silence kept around the speech
 MIN_SPEECH = 0.3          # find less sound than this and nothing is trimmed
 MONO = "aresample=48000,aformat=channel_layouts=mono"  # measure what's played: mono
@@ -355,17 +368,25 @@ def ffmpeg_log(src: Path, graph: str) -> str:
     ).stderr.decode(errors="replace")
 
 
-def level_and_trim(src: Path) -> dict:
-    """How to process a take: its loudness, the gain to apply, and where its sound starts and ends.
+def measure_loudness(src: Path, chain: str = "") -> tuple[float | None, float | None]:
+    """src's integrated loudness in LUFS (None if silent) and true peak in dBTP,
+    after an optional filter chain."""
+    summary = ffmpeg_log(src, f"{MONO},{chain + ',' if chain else ''}ebur128=peak=true").split("Summary:")[-1]
+    i = re.search(r"I:\s+(-?[\d.]+) LUFS", summary)
+    tp = re.search(r"Peak:\s+(-?[\d.]+|-inf) dBFS", summary)
+    loudness = float(i[1]) if i and float(i[1]) > -69.9 else None  # ebur128 says -70 for silence
+    return loudness, round(float(tp[1]), 2) if tp else None
 
-    {"version", "loudness" (LUFS, or None if silent), "gain_db", "trim": [start, end]
-    in seconds, or None if nothing is trimmed, "duration"}. Raises CalledProcessError
-    or TimeoutExpired on audio ffmpeg can't read.
+
+def level_and_trim(src: Path) -> dict:
+    """How to process a take: its loudness, the levelling gain, and where its sound starts and ends.
+
+    {"version", "loudness" (LUFS, or None if silent), "gain_db" (to PRE_LUFS),
+    "trim": [start, end] in seconds, or None if nothing is trimmed, "duration"}.
+    Raises CalledProcessError or TimeoutExpired on audio ffmpeg can't read.
     """
-    summary = ffmpeg_log(src, f"{MONO},ebur128").split("Summary:")[-1]
-    m = re.search(r"I:\s+(-?[\d.]+) LUFS", summary)
-    loudness = float(m[1]) if m and float(m[1]) > -69.9 else None  # ebur128 says -70 for silence
-    gain = round(min(TARGET_LUFS - loudness, MAX_GAIN_DB), 2) if loudness is not None else 0.0
+    loudness, _ = measure_loudness(src)
+    gain = round(min(PRE_LUFS - loudness, MAX_GAIN_DB), 2) if loudness is not None else 0.0
 
     log = ffmpeg_log(src, f"{MONO},volume={gain}dB,silencedetect=noise={SILENCE_DB}dB:d=0.1")
     times = re.findall(r"time=(\d+):(\d+):([\d.]+)", log)
@@ -385,9 +406,16 @@ def level_and_trim(src: Path) -> dict:
             "duration": round(duration, 3) if duration else None}
 
 
-def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
-    """Level, trim and encode a take as MP3: (mp3, level_and_trim() info).
+def limiter(ceiling_db: float) -> str:
+    """A limiter at this ceiling, run at 4x the sample rate so it catches peaks between samples."""
+    return f"aresample=192000,alimiter=limit={10 ** (ceiling_db / 20):.4f}:level=0,aresample=48000"
 
+
+def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
+    """Level, trim, compress and encode a take as MP3 (see PROCESS_VERSION).
+
+    Returns (mp3, info): level_and_trim()'s info plus "makeup_db", "ceiling_db"
+    (the limiter's) and "output": {"loudness", "true_peak"} of the finished MP3.
     Raises CalledProcessError/TimeoutExpired on bad input.
     """
     with tempfile.TemporaryDirectory(dir=workdir, prefix=".tmp-") as tmp:
@@ -395,11 +423,46 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
         src.write_bytes(data)
         info = level_and_trim(src)
         trim = f"atrim=start={info['trim'][0]}:end={info['trim'][1]},asetpts=PTS-STARTPTS," if info["trim"] else ""
-        graph = f"{MONO},{trim}volume={info['gain_db']}dB,alimiter=limit={PEAK_LIMIT}:level=0"
-        subprocess.run(
-            [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-af", graph, *MP3_ARGS, str(out)],
-            check=True, capture_output=True, timeout=FFMPEG_TIMEOUT,
-        )
+        chain = f"{MONO},{trim}volume={info['gain_db']}dB"
+        sound = info["loudness"] is not None
+        makeup, ceiling = 0.0, CEILING_DBTP
+        if sound:
+            chain += f",{COMPRESSOR}"
+            compressed, _ = measure_loudness(src, chain)
+            makeup = min(TARGET_LUFS - compressed, MAX_MAKEUP_DB) if compressed is not None else 0.0
+        tried = []       # (make-up gain, loudness it gave), each pass
+        settled = False  # the loudness is as close as it'll get without squashing
+        for _ in range(MAX_PASSES):
+            subprocess.run(
+                [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
+                 "-af", f"{chain},volume={makeup:.2f}dB,{limiter(ceiling)}", *MP3_ARGS, str(out)],
+                check=True, capture_output=True, timeout=FFMPEG_TIMEOUT,
+            )
+            loudness, peak = measure_loudness(out)
+            tried.append((makeup, loudness))
+            loud_ok = settled or not sound or loudness is None or abs(TARGET_LUFS - loudness) <= LOUDNESS_TOLERANCE
+            peak_ok = peak is None or peak <= CEILING_DBTP + 0.05
+            if loud_ok and peak_ok:
+                break
+            if not peak_ok:
+                ceiling -= peak - CEILING_DBTP  # the encoder overshot: lower the limiter by as much
+            if loud_ok:
+                continue
+            slope = 1.0  # loudness gained per dB of make-up gain
+            if len(tried) >= 2 and (dm := tried[-1][0] - tried[-2][0]):
+                slope = (tried[-1][1] - tried[-2][1]) / dm
+            if loudness < TARGET_LUFS and slope < MIN_RESPONSE:
+                makeup, settled = tried[-2][0], True  # back off to the last gain that mostly got through
+            elif loudness < TARGET_LUFS and makeup >= MAX_MAKEUP_DB:
+                settled = True
+                if peak_ok:
+                    break
+            else:
+                # The limiter absorbs part of any boost, so step by the measured response.
+                makeup = min(makeup + (TARGET_LUFS - loudness) / max(slope, MIN_RESPONSE), MAX_MAKEUP_DB)
+        info["makeup_db"] = round(makeup, 2)
+        info["ceiling_db"] = round(ceiling, 2)
+        info["output"] = {"loudness": loudness, "true_peak": peak}
         return out.read_bytes(), info
 
 
@@ -1221,7 +1284,14 @@ def normalize_takes(dry_run, force):
                 cut = (f"trim {info['trim'][0]:.2f}s from the start, {info['duration'] - info['trim'][1]:.2f}s from the end"
                        if info["trim"] and info["duration"] else "no trim")
                 warn = "  << very quiet: listen to this one" if info["loudness"] is None or info["loudness"] < -40 else ""
-                print(f"{'would process' if dry_run else 'processed   '} {where}: {loud}, gain {info['gain_db']:+5.1f} dB, {cut}{warn}")
+                gain = f"gain {info['gain_db']:+5.1f} dB"
+                result = ""
+                if out := info.get("output"):  # not on a dry run
+                    gain += f" + {info['makeup_db']:.1f}"
+                    result = f" -> {out['loudness']:.1f} LUFS" if out["loudness"] is not None else " -> silent"
+                    if out["true_peak"] is not None:
+                        result += f", peak {out['true_peak']:+.1f} dBTP"
+                print(f"{'would process' if dry_run else 'processed   '} {where}: {loud}, {gain}, {cut}{result}{warn}")
     if done and not dry_run:
         shutil.rmtree(JOINED, ignore_errors=True)  # cached whole cards used the old files
     print(f"{done} {'to process' if dry_run else 'processed'}, {skipped} already done, {failed} failed")
