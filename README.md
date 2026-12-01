@@ -326,7 +326,8 @@ once per printing and remembers the answer until it restarts. The page's
 
 ## Linking and embedding
 
-To share a card, copy the address bar while it's open: `/card/<scryfall-id>`.
+To share a card, press **📋 Copy link** next to its Scryfall link, or copy the
+address bar while it's open: `/card/<scryfall-id>`.
 Discord, Slack and other apps that show link previews get the card's name,
 who reads it, what's recorded, its set and number, and the card image, e.g.
 "Krenko, Mob Boss · Read by Dylan Kreibaum · Card text and flavor text ·

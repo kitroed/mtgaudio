@@ -1238,6 +1238,24 @@ $("random").addEventListener("click", guard(async () => {
   await show(card);
 }));
 
+// The card's shareable address (/card/<id>), which gets a link preview with the
+// card's name and readers. Falls back to showing it when the clipboard isn't
+// available (e.g. a plain-HTTP local server).
+$("copy-link").addEventListener("click", guard(async () => {
+  if (!current) return;
+  const url = `${location.origin}/card/${current.id}`;
+  try {
+    await navigator.clipboard.writeText(url);
+  } catch {
+    prompt("Copy this link:", url);
+    return;
+  }
+  const button = $("copy-link");
+  button.textContent = "✓ Copied";
+  say(`Link copied: ${url}`);
+  setTimeout(() => { button.textContent = "📋 Copy link"; }, 1500);
+}));
+
 $("next").addEventListener("click", guard(async () => {
   if (!current) return;
   const button = $("next");
