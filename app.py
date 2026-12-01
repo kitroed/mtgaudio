@@ -31,7 +31,8 @@ Each slot folder holds takes, possibly by different readers:
         20261130-201512-a1b2.source.webm   the upload, before conversion to MP3
         chosen.json                   optional: {"take": ID}, the take that plays
 
-A slot plays its chosen take, else its newest. A listener can prefer a reader
+A slot plays its chosen take, else its newest. Takes with no voice in them ("blank":
+see level_and_trim) are passed over unless every take is blank. A listener can prefer a reader
 (?reader=Name on play and audio links): their take wins wherever they recorded one.
 On a card, every slot (shared phrases and flavor included) then prefers the card's
 main voice, the reader of its rules text, so the card sounds like one person.
@@ -234,6 +235,11 @@ class Take:
     def reader(self) -> str:
         return reader_key(self.meta.get("reader") or "")
 
+    @property
+    def blank(self) -> bool:
+        """No voice found in it (see level_and_trim): it never plays over a take with one."""
+        return bool((self.meta.get("processing") or {}).get("blank"))
+
     def info(self) -> dict:
         return {
             "take": self.id,
@@ -242,6 +248,7 @@ class Take:
             "reader": self.meta.get("reader"),
             "license": self.meta.get("license"),
             "recorded_at": self.meta.get("recorded_at"),
+            "blank": self.blank,
         }
 
 
@@ -251,13 +258,18 @@ class Slot:
     takes: tuple[Take, ...]  # newest first, never empty
     chosen: str | None       # a take ID in takes, or None
 
+    def playable(self) -> tuple[Take, ...]:
+        """The takes that can play: those with a voice in them, or all of them if none has."""
+        return tuple(t for t in self.takes if not t.blank) or self.takes
+
     def default(self) -> Take:
-        """What plays for listeners without a preferred reader: chosen, else newest."""
-        return next((t for t in self.takes if t.id == self.chosen), self.takes[0])
+        """What plays for listeners without a preferred reader: chosen, else newest (of playable())."""
+        takes = self.playable()
+        return next((t for t in takes if t.id == self.chosen), takes[0])
 
     def by(self, reader: str) -> Take | None:
-        """This reader's take (reader_key form): the chosen one if it's theirs, else their newest."""
-        mine = [t for t in self.takes if reader and t.reader == reader]
+        """This reader's take (reader_key form): the chosen one if it's theirs, else their newest (of playable())."""
+        mine = [t for t in self.playable() if reader and t.reader == reader]
         return next((t for t in mine if t.id == self.chosen), mine[0] if mine else None)
 
     def pick(self, reader: str = "", main: str = "") -> Take:
@@ -343,7 +355,7 @@ def source_files(folder: Path, key: str) -> list[Path]:
 # that only stops clipping. The finished MP3 is measured, and the make-up gain (and,
 # if the encoder pushed a peak over the ceiling, the limiter) corrected and the take
 # re-encoded until it lands on the target.
-PROCESS_VERSION = 2
+PROCESS_VERSION = 3
 TARGET_LUFS = -15.0       # finished loudness
 CEILING_DBTP = -0.1       # finished peak: the limiter is there to stop clipping, not to add loudness
 PRE_LUFS = -18.0          # level going into the compressor, so its threshold means the same for every take
@@ -357,6 +369,8 @@ MIN_RESPONSE = 0.5        # if a boost raises the loudness by less than this sha
 SILENCE_DB = -45          # at PRE_LUFS, quieter than this counts as silence
 KEEP_BEFORE, KEEP_AFTER = 0.15, 0.25  # seconds of silence kept around the speech
 MIN_SPEECH = 0.3          # find less sound than this and nothing is trimmed
+NO_VOICE_LUFS = -50.0     # a take whose loud parts are quieter than this has no voice in it: it's
+                          # flagged "blank" (quiet speech measured -46 or louder; a blank take -55)
 MONO = "aresample=48000,aformat=channel_layouts=mono"  # measure what's played: mono
 
 
@@ -368,24 +382,31 @@ def ffmpeg_log(src: Path, graph: str) -> str:
     ).stderr.decode(errors="replace")
 
 
-def measure_loudness(src: Path, chain: str = "") -> tuple[float | None, float | None]:
-    """src's integrated loudness in LUFS (None if silent) and true peak in dBTP,
-    after an optional filter chain."""
-    summary = ffmpeg_log(src, f"{MONO},{chain + ',' if chain else ''}ebur128=peak=true").split("Summary:")[-1]
+def measure_loudness(src: Path, chain: str = "") -> tuple[float | None, float | None, float | None]:
+    """src's integrated loudness in LUFS (None if silent), true peak in dBTP, and how
+    loud its loud parts are (the 95th percentile of its momentary loudness, in LUFS;
+    None if there's nothing to measure), after an optional filter chain."""
+    log = ffmpeg_log(src, f"{MONO},{chain + ',' if chain else ''}ebur128=peak=true")
+    log, summary = log.rsplit("Summary:", 1) if "Summary:" in log else (log, "")
     i = re.search(r"I:\s+(-?[\d.]+) LUFS", summary)
     tp = re.search(r"Peak:\s+(-?[\d.]+|-inf) dBFS", summary)
     loudness = float(i[1]) if i and float(i[1]) > -69.9 else None  # ebur128 says -70 for silence
-    return loudness, round(float(tp[1]), 2) if tp else None
+    # ebur128 logs the momentary loudness every 0.1 s; -120 and below means nothing yet
+    momentary = sorted(v for m in re.findall(r"\bM:\s*(-?[\d.]+)", log) if (v := float(m)) > -120)
+    loud_parts = round(momentary[int(len(momentary) * 0.95)], 1) if momentary else None
+    return loudness, round(float(tp[1]), 2) if tp else None, loud_parts
 
 
 def level_and_trim(src: Path) -> dict:
     """How to process a take: its loudness, the levelling gain, and where its sound starts and ends.
 
-    {"version", "loudness" (LUFS, or None if silent), "gain_db" (to PRE_LUFS),
-    "trim": [start, end] in seconds, or None if nothing is trimmed, "duration"}.
-    Raises CalledProcessError or TimeoutExpired on audio ffmpeg can't read.
+    {"version", "loudness" (LUFS, or None if silent), "loud_parts" (see measure_loudness),
+    "blank" (no voice in it: silent, or its loud parts are under NO_VOICE_LUFS),
+    "gain_db" (to PRE_LUFS), "trim": [start, end] in seconds, or None if nothing is
+    trimmed, "duration"}. Raises CalledProcessError or TimeoutExpired on audio ffmpeg can't read.
     """
-    loudness, _ = measure_loudness(src)
+    loudness, _, loud_parts = measure_loudness(src)
+    blank = loudness is None or (loud_parts is not None and loud_parts < NO_VOICE_LUFS)
     gain = round(min(PRE_LUFS - loudness, MAX_GAIN_DB), 2) if loudness is not None else 0.0
 
     log = ffmpeg_log(src, f"{MONO},volume={gain}dB,silencedetect=noise={SILENCE_DB}dB:d=0.1")
@@ -402,8 +423,8 @@ def level_and_trim(src: Path) -> dict:
             start, end = max(0.0, sound_from - KEEP_BEFORE), min(duration, sound_to + KEEP_AFTER)
             if start > 0.01 or end < duration - 0.01:
                 trim = [round(start, 3), round(end, 3)]
-    return {"version": PROCESS_VERSION, "loudness": loudness, "gain_db": gain, "trim": trim,
-            "duration": round(duration, 3) if duration else None}
+    return {"version": PROCESS_VERSION, "loudness": loudness, "loud_parts": loud_parts, "blank": blank,
+            "gain_db": gain, "trim": trim, "duration": round(duration, 3) if duration else None}
 
 
 def limiter(ceiling_db: float) -> str:
@@ -428,7 +449,7 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
         makeup, ceiling = 0.0, CEILING_DBTP
         if sound:
             chain += f",{COMPRESSOR}"
-            compressed, _ = measure_loudness(src, chain)
+            compressed, _, _ = measure_loudness(src, chain)
             makeup = min(TARGET_LUFS - compressed, MAX_MAKEUP_DB) if compressed is not None else 0.0
         tried = []       # (make-up gain, loudness it gave), each pass
         settled = False  # the loudness is as close as it'll get without squashing
@@ -438,7 +459,7 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
                  "-af", f"{chain},volume={makeup:.2f}dB,{limiter(ceiling)}", *MP3_ARGS, str(out)],
                 check=True, capture_output=True, timeout=FFMPEG_TIMEOUT,
             )
-            loudness, peak = measure_loudness(out)
+            loudness, peak, _ = measure_loudness(out)
             tried.append((makeup, loudness))
             loud_ok = settled or not sound or loudness is None or abs(TARGET_LUFS - loudness) <= LOUDNESS_TOLERANCE
             peak_ok = peak is None or peak <= CEILING_DBTP + 0.05
@@ -785,7 +806,7 @@ def put_audio(scope, sid, key):
         prune(folder)
         abort(400, description="couldn't read that audio file")
     atomic_write(folder / f"{take}.json", json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
-    return {**scope_status(scope, sid, key), "take": take}
+    return {**scope_status(scope, sid, key), "take": take, "blank": bool((processing or {}).get("blank"))}
 
 
 @app.put(f"/api/{SCOPE}/<sid>/choose/<key>")
@@ -1283,7 +1304,8 @@ def normalize_takes(dry_run, force):
                 loud = f"{info['loudness']:6.1f} LUFS" if info["loudness"] is not None else "    silent"
                 cut = (f"trim {info['trim'][0]:.2f}s from the start, {info['duration'] - info['trim'][1]:.2f}s from the end"
                        if info["trim"] and info["duration"] else "no trim")
-                warn = "  << very quiet: listen to this one" if info["loudness"] is None or info["loudness"] < -40 else ""
+                warn = ("  << no voice found: delete it?" if info["blank"] else
+                        "  << very quiet: listen to this one" if info["loudness"] < -40 else "")
                 gain = f"gain {info['gain_db']:+5.1f} dB"
                 result = ""
                 if out := info.get("output"):  # not on a dry run
@@ -1412,6 +1434,8 @@ def all_activity(reader: str = "") -> list[Activity]:
                 if not TAKE_RE.fullmatch(take) or not audio_files(folder, take):
                     continue
                 meta = read_meta(meta_path)
+                if (meta.get("processing") or {}).get("blank"):
+                    continue  # nothing was read
                 name = " ".join((meta.get("reader") or "").split())
                 if reader and reader_key(name) != reader:
                     continue

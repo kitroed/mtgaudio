@@ -208,8 +208,15 @@ function readerKey(name) {
   return (name ?? "").split(/\s+/).filter(Boolean).join(" ").toLowerCase();
 }
 
+// Takes with no voice in them (blank) only play if every take is blank.
+function playable(reading) {
+  const voiced = reading.takes.filter((t) => !t.blank);
+  return voiced.length ? voiced : reading.takes;
+}
+
 function defaultTake(reading) {
-  return reading.takes.find((t) => t.take === reading.chosen) ?? reading.takes[0];
+  const takes = playable(reading);
+  return takes.find((t) => t.take === reading.chosen) ?? takes[0];
 }
 
 // The take a slot plays here: the preferred voice's, else the card's main voice's
@@ -217,7 +224,7 @@ function defaultTake(reading) {
 function pickTake(reading, main = "") {
   if (!reading) return null;
   const by = (who) => {
-    const mine = who ? reading.takes.filter((t) => readerKey(t.reader) === readerKey(who)) : [];
+    const mine = who ? playable(reading).filter((t) => readerKey(t.reader) === readerKey(who)) : [];
     return mine.find((t) => t.take === reading.chosen) ?? mine[0];
   };
   return by(voice) ?? by(main) ?? defaultTake(reading);
@@ -880,6 +887,7 @@ function renderTakes(slot, playing) {
         t === def ? el("span", { class: "badge" }, reading.chosen ? "Chosen" : n > 1 ? "Newest, plays" : "Plays") : null,
         t === playing && t !== def ? el("span", { class: "badge" },
           voice && readerKey(t.reader) === readerKey(voice) ? "Your preferred voice" : "Matches this card's voice") : null,
+        t.blank ? el("span", { class: "badge blank", title: "No voice was found in this take, so it doesn't play while there's a take with one. Listen, and delete it if it's empty." }, "No voice?") : null,
       ),
       el("audio", { controls: true, preload: "none", "aria-label": `Take by ${t.reader || "unnamed reader"}`, src: takeUrl(slot.scope, slot.id, slot.key, t) }),
       el("div", { class: "row edit-only" },
@@ -913,12 +921,22 @@ async function uploadReading(slot, blob, filename, text) {
   form.append("reader", $("reader").value.trim());
   form.append("license", $("license").value.trim());
   say("Saving take…");
-  await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}`, { method: "PUT", body: form });
+  const saved = await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}`, { method: "PUT", body: form });
   drafts.delete(slot.slotId);
   if (slot.reading) openTakes.add(slot.slotId);  // show where the new take landed
-  say(slot.reading?.chosen
-    ? "Take saved. The chosen take still plays; use “Use this one” to switch."
-    : "Take saved.");
+  if (saved.blank) {
+    if (confirm("No voice was found in that take: it sounds blank. Delete it?")) {
+      await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}/${saved.take}`, { method: "DELETE" });
+      say("Blank take deleted.");
+    } else {
+      openTakes.add(slot.slotId);
+      say("Take kept, marked “No voice?”. It won't play while there's a take with a voice in it.", true);
+    }
+  } else {
+    say(slot.reading?.chosen
+      ? "Take saved. The chosen take still plays; use “Use this one” to switch."
+      : "Take saved.");
+  }
   if (current) await refreshStatus();
   refreshLists();
 }

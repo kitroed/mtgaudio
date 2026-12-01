@@ -80,7 +80,7 @@ docker exec mtg_audio flask --app app normalize
 
 It works from each take's original, keeps file modification times (so the
 Library's order doesn't change), and flags very quiet takes worth
-re-recording. It's safe to run again: processed takes are skipped. After
+re-recording and blank ones worth deleting. It's safe to run again: processed takes are skipped. After
 changing the processing settings in `app.py`, bump `PROCESS_VERSION` and run it
 again, or pass `--force` to reprocess everything from the originals.
 
@@ -196,10 +196,17 @@ saved, so pieces sound alike alone and joined into a whole card:
   if it missed the loudness by more than 0.3 LU (with the gain corrected), or
   if the encoder pushed a peak over −0.1 dBTP (with the limiter lowered by as
   much, for that take only).
+- **Checked for a voice:** a take whose loudest moments stay under −50 LUFS
+  (or that's silent) is marked **blank**. Quiet speech measures −46 or louder;
+  a recording with nobody speaking, about −55. A blank take never plays while
+  the slot has a take with a voice in it, and it's left out of the activity
+  feed. Right after recording one, the page offers to delete it; otherwise it
+  shows "No voice?" in the takes list.
 
 What was done is saved with the take, under `"processing"`: its measured
 loudness, the levelling and make-up gains, the limiter's ceiling, what was
-trimmed, its original length, and the finished file's loudness and true peak (`"output"`). The
+trimmed, its original length, how loud its loud parts are, whether it's
+blank, and the finished file's loudness and true peak (`"output"`). The
 original upload is always kept, so processing can be redone with different
 settings.
 
@@ -350,7 +357,8 @@ For face `i` of a printing:
 
 Within the slot that plays, the take is the preferred reader's if a
 `?reader=` is given and they recorded one, else the card's main voice's, else
-the chosen take, else the newest. Joined whole cards use one voice where they can (see
+the chosen take, else the newest, passing over blank takes (no voice found)
+unless every take is blank. Joined whole cards use one voice where they can (see
 [Takes and voices](#takes-and-voices)).
 
 The server applies these rules for you:
