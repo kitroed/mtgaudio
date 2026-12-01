@@ -69,14 +69,20 @@ change it, edit `.env` on the server and run `docker compose up -d`.
 
 Back up `data/` on the server. Everything else can be redeployed.
 
-To convert readings saved before MP3 conversion existed (or saved while
-ffmpeg was unavailable), run:
+Every take is levelled and trimmed when it's saved (see
+[Levels and silence](#levels-and-silence)). To process takes saved before that
+existed, or while ffmpeg was unavailable, run:
 
 ```sh
-docker exec mtg_audio flask --app app transcode
+docker exec mtg_audio flask --app app normalize --dry-run   # measure, and say what would change
+docker exec mtg_audio flask --app app normalize
 ```
 
-It's safe to run again: takes that are already MP3 are skipped.
+It works from each take's original, keeps file modification times (so the
+Library's order doesn't change), and flags very quiet takes worth
+re-recording. It's safe to run again: processed takes are skipped. After
+changing the processing settings in `app.py`, bump `PROCESS_VERSION` and run it
+again, or pass `--force` to reprocess everything from the originals.
 
 Readings saved before takes existed sat next to each other in the card's
 folder (`0-name.mp3`). To move each into its slot's folder as that slot's
@@ -166,10 +172,29 @@ name in a menu fall back to the usual takes.
      pieces existed. They appear only if one exists, and play until every
      piece is recorded.
 3. Press **Record** (your browser asks for the microphone) or **Upload** an
-   existing file (mp3, m4a, ogg, opus, webm, wav or flac). The server converts
-   everything to MP3 (mono, 96 kbps) so links and embeds play on any device.
-   It keeps the original file alongside. Running locally without ffmpeg, files
-   are stored as uploaded.
+   existing file (mp3, m4a, ogg, opus, webm, wav or flac, up to 50 MB). The
+   server levels and trims it (see [Levels and silence](#levels-and-silence))
+   and converts it to MP3 (mono, 96 kbps) so links and embeds play on any
+   device. It keeps the original file alongside. Running locally without
+   ffmpeg, files are stored as uploaded.
+
+### Levels and silence
+
+Readers, rooms and microphones differ, so every take is processed when it's
+saved, so pieces sound alike alone and joined into a whole card:
+
+- **Levelled** to −18 LUFS, a common loudness for speech, with a single gain
+  for the whole take (no pumping on short clips). Boosts stop at +20 dB, so a
+  near-silent take doesn't turn into loud hiss, and a limiter keeps peaks
+  below about −2 dBFS.
+- **Trimmed:** silence at the start and end is cut, keeping 0.15 s before the
+  speech and 0.25 s after, so the pauses between joined pieces are even.
+  Silence is judged after levelling. If less than 0.3 s of sound is found
+  (or a noisy recording never goes quiet), nothing is trimmed.
+
+What was done is saved with the take, under `"processing"`: its measured
+loudness, the gain, what was trimmed and its original length. The original
+upload is always kept, so processing can be redone with different settings.
 
 ### Takes and voices
 
@@ -256,11 +281,10 @@ each slot folder (0-name/ and so on):
 data/cache/joined/<id>.mp3             whole cards joined from their pieces
 ```
 
-Every take has a `.json` with its text and credits, and may have a
-`.source.*` file. The `.source.*` files are the originals as recorded or
-uploaded. They're only there so a take can be re-encoded later without
-losing more quality, and the app never serves them. An upload that's already
-MP3 is stored as is, with no source file. A slot folder disappears when its
+Every take has a `.json` with its text, credits and how it was processed, and
+a `.source.*` file: the original as recorded or uploaded. Originals are only
+there so a take can be processed again without losing quality, and the app
+never serves them. A slot folder disappears when its
 last take is deleted.
 
 Card folders are sharded by the first two characters of the ID, the way

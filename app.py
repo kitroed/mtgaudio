@@ -328,24 +328,84 @@ def source_files(folder: Path, key: str) -> list[Path]:
     return [p for ext in AUDIO_TYPES if (p := folder / f"{key}.source{ext}").is_file()]
 
 
-def to_mp3(data: bytes, ext: str, workdir: Path) -> bytes:
-    """Encode audio as MP3. Raises CalledProcessError/TimeoutExpired on bad input."""
+# Every take is levelled and trimmed as it's saved, so pieces by different readers
+# and microphones sound alike, alone or joined. Bump PROCESS_VERSION when this
+# changes; `flask normalize` reprocesses older takes from their originals.
+PROCESS_VERSION = 1
+TARGET_LUFS = -18.0       # spoken-word loudness
+MAX_GAIN_DB = 20.0        # so a near-silent take doesn't become loud hiss
+PEAK_LIMIT = 0.79         # about -2 dBFS: the limiter's ceiling after the gain
+SILENCE_DB = -45          # after levelling, quieter than this counts as silence
+KEEP_BEFORE, KEEP_AFTER = 0.15, 0.25  # seconds of silence kept around the speech
+MIN_SPEECH = 0.3          # find less sound than this and nothing is trimmed
+MONO = "aresample=48000,aformat=channel_layouts=mono"  # measure what's played: mono
+
+
+def ffmpeg_log(src: Path, graph: str) -> str:
+    """Run src through a filter graph, discarding the audio; returns ffmpeg's log."""
+    return subprocess.run(
+        [FFMPEG, "-nostdin", "-hide_banner", "-i", str(src), "-af", graph, "-f", "null", "-"],
+        check=True, capture_output=True, timeout=FFMPEG_TIMEOUT,
+    ).stderr.decode(errors="replace")
+
+
+def level_and_trim(src: Path) -> dict:
+    """How to process a take: its loudness, the gain to apply, and where its sound starts and ends.
+
+    {"version", "loudness" (LUFS, or None if silent), "gain_db", "trim": [start, end]
+    in seconds, or None if nothing is trimmed, "duration"}. Raises CalledProcessError
+    or TimeoutExpired on audio ffmpeg can't read.
+    """
+    summary = ffmpeg_log(src, f"{MONO},ebur128").split("Summary:")[-1]
+    m = re.search(r"I:\s+(-?[\d.]+) LUFS", summary)
+    loudness = float(m[1]) if m and float(m[1]) > -69.9 else None  # ebur128 says -70 for silence
+    gain = round(min(TARGET_LUFS - loudness, MAX_GAIN_DB), 2) if loudness is not None else 0.0
+
+    log = ffmpeg_log(src, f"{MONO},volume={gain}dB,silencedetect=noise={SILENCE_DB}dB:d=0.1")
+    times = re.findall(r"time=(\d+):(\d+):([\d.]+)", log)
+    duration = int(times[-1][0]) * 3600 + int(times[-1][1]) * 60 + float(times[-1][2]) if times else None
+    starts = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", log)]
+    ends = [float(x) for x in re.findall(r"silence_end: (-?[\d.]+)", log)]
+    trim = None
+    if duration:
+        quiet = [(a, ends[n] if n < len(ends) else duration) for n, a in enumerate(starts)]
+        sound_from = next((b for a, b in quiet if a <= 0.01), 0.0)
+        sound_to = next((a for a, b in quiet if b >= duration - 0.01 and a > sound_from), duration)
+        if sound_to - sound_from >= MIN_SPEECH:
+            start, end = max(0.0, sound_from - KEEP_BEFORE), min(duration, sound_to + KEEP_AFTER)
+            if start > 0.01 or end < duration - 0.01:
+                trim = [round(start, 3), round(end, 3)]
+    return {"version": PROCESS_VERSION, "loudness": loudness, "gain_db": gain, "trim": trim,
+            "duration": round(duration, 3) if duration else None}
+
+
+def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
+    """Level, trim and encode a take as MP3: (mp3, level_and_trim() info).
+
+    Raises CalledProcessError/TimeoutExpired on bad input.
+    """
     with tempfile.TemporaryDirectory(dir=workdir, prefix=".tmp-") as tmp:
         src, out = Path(tmp) / f"in{ext}", Path(tmp) / "out.mp3"
         src.write_bytes(data)
+        info = level_and_trim(src)
+        trim = f"atrim=start={info['trim'][0]}:end={info['trim'][1]},asetpts=PTS-STARTPTS," if info["trim"] else ""
+        graph = f"{MONO},{trim}volume={info['gain_db']}dB,alimiter=limit={PEAK_LIMIT}:level=0"
         subprocess.run(
-            [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), *MP3_ARGS, str(out)],
+            [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-af", graph, *MP3_ARGS, str(out)],
             check=True, capture_output=True, timeout=FFMPEG_TIMEOUT,
         )
-        return out.read_bytes()
+        return out.read_bytes(), info
 
 
-def store_audio(folder: Path, key: str, data: bytes, ext: str) -> None:
-    """Save a reading's audio (as MP3 when ffmpeg is available) and drop older formats."""
+def store_audio(folder: Path, key: str, data: bytes, ext: str) -> dict | None:
+    """Save a take: levelled and trimmed MP3 when ffmpeg is available, keeping the
+    upload as <key>.source.<ext>, and drop older formats. Returns the processing
+    info (see level_and_trim), or None without ffmpeg (stored as uploaded).
+    """
     folder.mkdir(parents=True, exist_ok=True)
-    source = None
-    if FFMPEG and ext != ".mp3":
-        mp3 = to_mp3(data, ext, folder)  # first, so bad input fails before anything changes
+    source = info = None
+    if FFMPEG:
+        mp3, info = process_audio(data, ext, folder)  # first, so bad input fails before anything changes
         source = folder / f"{key}.source{ext}"
         atomic_write(source, data)
         data, ext = mp3, ".mp3"
@@ -356,6 +416,7 @@ def store_audio(folder: Path, key: str, data: bytes, ext: str) -> None:
     for old in source_files(folder, key):
         if old != source:
             old.unlink(missing_ok=True)
+    return info
 
 
 def prune(folder: Path) -> None:
@@ -647,7 +708,8 @@ def put_audio(scope, sid, key):
 
     folder, take = slot_dir(scope, sid, key), new_take_id(now)
     try:
-        store_audio(folder, take, data, ext)
+        if processing := store_audio(folder, take, data, ext):
+            meta["processing"] = processing
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         stderr = getattr(e, "stderr", b"") or b""
         app.logger.warning("ffmpeg failed for %s/%s/%s: %s", scope, sid, key, stderr.decode(errors="replace")[-500:])
@@ -1090,29 +1152,56 @@ def migrate_takes(dry_run):
     print(f"{moved} {'to move' if dry_run else 'moved'}")
 
 
-@app.cli.command("transcode")
-def transcode_existing():
-    """Convert existing non-MP3 takes to MP3, keeping the originals as sources.
+@app.cli.command("normalize")
+@click.option("--dry-run", is_flag=True, help="Only measure, and say what would change.")
+@click.option("--force", is_flag=True, help="Also reprocess takes already done with this version.")
+def normalize_takes(dry_run, force):
+    """Level, trim and convert to MP3 every take not yet processed (see level_and_trim).
 
-    Run in the container: docker exec mtg_audio flask --app app transcode
+    Works from each take's original upload (<take>.source.*), or, for takes saved
+    without one, from its MP3, which is kept as the original first. Files keep
+    their modification times, so the Library's order doesn't change; joined
+    whole cards are rebuilt on demand.
+    Run in the container: docker exec mtg_audio flask --app app normalize
     """
     if not FFMPEG:
         sys.exit("ffmpeg not found")
-    done = failed = 0
+    done = skipped = failed = 0
     for scope in SCOPE_DIRS:
         for folder in slot_folders(scope):
-            for audio in sorted(folder.iterdir()):
-                if audio.suffix == ".mp3" or audio.suffix not in AUDIO_TYPES or not TAKE_RE.fullmatch(audio.stem):
+            slot = load_slot(folder)
+            for take in slot.takes if slot else ():
+                if not force and (take.meta.get("processing") or {}).get("version") == PROCESS_VERSION:
+                    skipped += 1
                     continue
-                where = audio.relative_to(DATA)
+                sources = source_files(folder, take.id)
+                original = sources[0] if sources else take.path
+                where = take.path.relative_to(DATA)
                 try:
-                    store_audio(folder, audio.stem, audio.read_bytes(), audio.suffix)
-                    done += 1
-                    print(f"converted {where}")
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    if dry_run:
+                        info = level_and_trim(original)
+                    else:
+                        meta_path = folder / f"{take.id}.json"
+                        stamps = {p: p.stat() for p in (take.path, meta_path) if p.is_file()}
+                        info = store_audio(folder, take.id, original.read_bytes(), original.suffix)
+                        meta = {**take.meta, "processing": info}
+                        atomic_write(meta_path, json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
+                        for old, st in stamps.items():
+                            path = meta_path if old == meta_path else folder / f"{take.id}.mp3"
+                            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
                     failed += 1
-                    print(f"FAILED    {where}")
-    print(f"{done} converted, {failed} failed")
+                    print(f"FAILED       {where}: {e}")
+                    continue
+                done += 1
+                loud = f"{info['loudness']:6.1f} LUFS" if info["loudness"] is not None else "    silent"
+                cut = (f"trim {info['trim'][0]:.2f}s from the start, {info['duration'] - info['trim'][1]:.2f}s from the end"
+                       if info["trim"] and info["duration"] else "no trim")
+                warn = "  << very quiet: listen to this one" if info["loudness"] is None or info["loudness"] < -40 else ""
+                print(f"{'would process' if dry_run else 'processed   '} {where}: {loud}, gain {info['gain_db']:+5.1f} dB, {cut}{warn}")
+    if done and not dry_run:
+        shutil.rmtree(JOINED, ignore_errors=True)  # cached whole cards used the old files
+    print(f"{done} {'to process' if dry_run else 'processed'}, {skipped} already done, {failed} failed")
 
 
 @app.cli.command("share-flavor")
