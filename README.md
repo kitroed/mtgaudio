@@ -215,13 +215,20 @@ limit), `silent`, or `passes` (ran out of tries). `"settings"` records the
 settings used, including the ffmpeg version. The original upload is always
 kept, so processing can be redone with different settings.
 
+In the takes list, **Sound details** under each take shows this record:
+loudness as recorded and finished, peak, the gains, what was trimmed, the
+voice check, how many encodes it took and why it stopped. A take that stopped
+below the target (`squash` or `cap`) is marked **Quieter**; a louder, steadier
+take would match the others better. The status and lookup responses carry
+each take's `"stop"`, for that badge.
+
 ### Takes and voices
 
 Recording into a slot that already has a reading adds another **take**;
 nothing is replaced. Several people can read the same slot, and one person
 can try again. Each slot plays one take: the **chosen** one if someone picked
 it, otherwise the newest. Under a slot's player, **N takes** lists every take
-with its reader and when it was recorded. Times are stored in UTC and shown in
+with its reader, when it was recorded, and how its sound was processed. Times are stored in UTC and shown in
 your browser's time zone; hover one for the full date, time and zone. With the password, **Use this one** makes a take
 the one that plays, **Let the newest play** undoes that, and **Delete**
 removes one take. Recording a new take doesn't change a choice someone has

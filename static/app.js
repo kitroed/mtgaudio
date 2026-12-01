@@ -25,6 +25,8 @@ let flavorCounts = new Map();    // flavor key -> how many of the card's printin
 const printedCache = new Map();  // English card id -> printed wording per face (MTGJSON), or null
 const openOverrides = new Set(); // "<card id>:<face>" where the user asked to add one
 const openTakes = new Set();     // slot ids whose list of takes is expanded
+const openInfo = new Set();      // take URLs whose sound details are expanded
+const takeInfo = new Map();      // take URL -> its details from /info (a promise until loaded)
 let voice = localStorage.getItem("voice") ?? "";  // the listener's preferred reader, or ""
 let withFlavor = localStorage.getItem("withFlavor") === "1";  // Whole card player adds the flavor text
 
@@ -851,7 +853,7 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
       src: takeUrl(scope, id, key, take),
     }) : null,
     credit ? el("p", { class: "credit muted", title: localTime(take.recorded_at, true) }, credit) : null,
-    reading && (reading.takes.length > 1 || canEdit()) ? renderTakes(slot, take) : null,
+    reading ? renderTakes(slot, take) : null,
     el("div", { class: "row edit-only" },
       el("button", {
         type: "button",
@@ -867,6 +869,85 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
       }),
     ),
   );
+}
+
+// Why a take finished below the loudness target (process_audio's "stop").
+const QUIET_STOPS = {
+  squash: "raising it further would have squashed its loudest sounds",
+  cap: "it was recorded very quietly, and the boost is capped so noise doesn't come up too",
+};
+const STOP_TEXT = {
+  target: "reached the target",
+  squash: "stopped short rather than squash the loudest sounds",
+  cap: "stopped at the +12 dB make-up limit",
+  silent: "silent: nothing to level",
+  passes: "ran out of tries",
+};
+
+// How a take's audio was processed, loaded from /info the first time it's opened.
+function renderTakeInfo(url) {
+  const body = el("div", { class: "take-info-body" });
+  const fill = (info) => body.replaceChildren(...takeInfoRows(info));
+  const load = () => {
+    if (!takeInfo.has(url)) {
+      takeInfo.set(url, api(`${url}/info`).then(
+        (info) => { takeInfo.set(url, info); return info; },
+        (e) => { takeInfo.delete(url); throw e; },  // try again next time it's opened
+      ));
+    }
+    const got = takeInfo.get(url);
+    if (got instanceof Promise) {
+      body.replaceChildren(el("p", { class: "muted" }, "Loading…"));
+      got.then(fill, (e) => body.replaceChildren(el("p", { class: "muted" }, `Couldn't load the details: ${e.message}`)));
+    } else fill(got);
+  };
+  const open = openInfo.has(url);
+  if (open) load();
+  return el("details", {
+    class: "take-info",
+    open,
+    ontoggle: (e) => {
+      if (e.target.open) { openInfo.add(url); load(); } else openInfo.delete(url);
+    },
+  }, el("summary", {}, "Sound details"), body);
+}
+
+function takeInfoRows(info) {
+  const p = info.processing;
+  if (!p) return [el("p", { class: "muted" }, "Stored as uploaded, without processing.")];
+  const db = (v) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(1)}`;
+  const out = p.output ?? {};
+  const rows = [];
+  const row = (name, ...value) => rows.push(el("dt", {}, name), el("dd", {}, ...value));
+  const target = p.settings?.target_lufs ?? -15;
+  row("Loudness", p.loudness == null ? "silent"
+    : `${db(p.loudness)} LUFS as recorded → ${out.loudness == null ? "silent" : `${db(out.loudness)} LUFS`} (target ${db(target)})`);
+  if (out.true_peak != null) {
+    row("Peak", `${db(out.true_peak)} dBTP` + (p.ceiling_db < (p.settings?.ceiling_dbtp ?? -0.1) - 0.01
+      ? ` (limiter lowered to ${db(p.ceiling_db)} to stop the MP3 going over)` : ` (limit ${db(p.settings?.ceiling_dbtp ?? -0.1)})`));
+  }
+  if (p.loudness != null) {
+    const levelled = p.loudness + p.gain_db;
+    // How much the compressor lowered the loudness (measured before and after it; noise near zero)
+    const comp = p.compressed_loudness != null && p.compressed_loudness - levelled <= -0.1 ? p.compressed_loudness - levelled : null;
+    row("Processing", [
+      `${db(p.gain_db)} dB to level`,
+      comp != null ? `compressor ${db(comp)} dB` : null,
+      p.makeup_db ? `${db(p.makeup_db)} dB make-up` : null,
+    ].filter(Boolean).join(", "));
+  }
+  row("Trimmed", p.trim && p.duration
+    ? `${p.trim[0].toFixed(2)} s from the start, ${(p.duration - p.trim[1]).toFixed(2)} s from the end (of ${p.duration.toFixed(1)} s)`
+    : "nothing");
+  if (p.loud_parts != null) row("Voice check", `loudest moments ${db(p.loud_parts)} LUFS` + (p.blank ? " — too quiet to be a voice" : ""));
+  if (p.passes) {
+    row("Encodes", `${p.passes.length} (${STOP_TEXT[p.stop] ?? p.stop})`);
+  }
+  if (p.settings) {
+    const kbps = (p.settings.mp3.match(/-b:a (\d+)k/) || [])[1];
+    row("Made with", [p.settings.ffmpeg && `ffmpeg ${p.settings.ffmpeg}`, kbps && `MP3 ${kbps} kbps mono`, `processing version ${p.version}`].filter(Boolean).join(", "));
+  }
+  return [el("dl", {}, ...rows)];
 }
 
 // Every take of a slot: who read it, when, and which one plays. With the
@@ -888,8 +969,10 @@ function renderTakes(slot, playing) {
         t === playing && t !== def ? el("span", { class: "badge" },
           voice && readerKey(t.reader) === readerKey(voice) ? "Your preferred voice" : "Matches this card's voice") : null,
         t.blank ? el("span", { class: "badge blank", title: "No voice was found in this take, so it doesn't play while there's a take with one. Listen, and delete it if it's empty." }, "No voice?") : null,
+        !t.blank && QUIET_STOPS[t.stop] ? el("span", { class: "badge quiet", title: `This take finished below the −15 LUFS target: ${QUIET_STOPS[t.stop]}. A louder, steadier take would match the others better.` }, "Quieter") : null,
       ),
       el("audio", { controls: true, preload: "none", "aria-label": `Take by ${t.reader || "unnamed reader"}`, src: takeUrl(slot.scope, slot.id, slot.key, t) }),
+      renderTakeInfo(takeUrl(slot.scope, slot.id, slot.key, t)),
       el("div", { class: "row edit-only" },
         t.take === reading.chosen
           ? el("button", { type: "button", class: "small", onclick: guard(() => chooseTake(slot, null)) }, "Let the newest play")

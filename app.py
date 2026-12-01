@@ -249,6 +249,7 @@ class Take:
             "license": self.meta.get("license"),
             "recorded_at": self.meta.get("recorded_at"),
             "blank": self.blank,
+            "stop": (self.meta.get("processing") or {}).get("stop"),  # see process_audio
         }
 
 
