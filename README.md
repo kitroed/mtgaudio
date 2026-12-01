@@ -199,7 +199,9 @@ counts as covered when all its pieces are recorded, or when a whole-card
 reading exists. Flavor text counts as covered by a shared reading of the same
 text. A non-English printing needs readings in its own language for its card
 text to count as covered. The **Library** lists every card with readings
-(shared phrases aren't listed). Pages are deep-linkable as
+(shared phrases aren't listed). Its **Speaker** menu narrows it to the cards
+one reader recorded takes for, listing just their readings and counting their
+takes. Pages are deep-linkable as
 `http://127.0.0.1:5050/#<scryfall-id>`.
 
 ## Storage

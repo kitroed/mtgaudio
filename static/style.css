@@ -193,3 +193,6 @@ main { padding-bottom: 48px; }
   #card { grid-template-columns: 1fr; }
   #img-link { position: static; max-width: 240px; }
 }
+.library-filter { margin: 0 0 8px; font-size: 14px; color: var(--muted); }
+.library-filter label { display: flex; gap: 6px; align-items: center; }
+.library-filter select { padding: 3px 8px; font-size: 14px; }

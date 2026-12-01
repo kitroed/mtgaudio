@@ -348,9 +348,9 @@ function displayName(card) {
   return printed && card.lang !== "en" ? `${printed} (${card.name})` : card.name;
 }
 
-function readingCountBadge(n, notes) {
+function readingCountBadge(n, notes, title = `${n} reading${n > 1 ? "s" : ""}`) {
   return el("span", { class: "badges" },
-    n ? el("span", { class: "badge", title: `${n} reading${n > 1 ? "s" : ""}` }, `🎧 ${n}`) : null,
+    n ? el("span", { class: "badge", title }, `🎧 ${n}`) : null,
     notes ? el("span", { class: "badge", title: "Has notes" }, "📝") : null,
   );
 }
@@ -1065,22 +1065,43 @@ function readingName(key) {
   return face === "0" ? name : `${name} (face ${Number(face) + 1})`;
 }
 
+let libraryItems = [];  // from /api/library, newest first
+let libraryReader = localStorage.getItem("libraryReader") ?? "";  // Speaker filter, or ""
+
 async function loadLibrary() {
-  const items = await api("/api/library");
-  const ul = $("library");
-  if (!items.length) {
-    ul.replaceChildren(el("li", { class: "muted" }, "Nothing recorded yet. Look up a card to start."));
-    return;
-  }
+  libraryItems = await api("/api/library");
   try {
-    await resolveMany(items);
+    await resolveMany(libraryItems);
   } catch (e) {
     say(`Couldn't fetch names from Scryfall: ${e.message}`, true);
   }
-  ul.replaceChildren(...items.map((item) => {
+  renderLibrary();
+}
+
+// The library, or with a Speaker chosen, only the cards they recorded takes for,
+// listing just their readings.
+function renderLibrary() {
+  const ul = $("library");
+  const who = readerKey(libraryReader);
+  const rows = libraryItems.map((item) => {
+    const keys = Object.keys(item.readings).filter((k) => !who || item.readings[k].takes.some((t) => readerKey(t.reader) === who));
+    const takes = who ? keys.reduce((n, k) => n + item.readings[k].takes.filter((t) => readerKey(t.reader) === who).length, 0) : 0;
+    return { item, keys, takes };
+  }).filter((r) => !who || r.keys.length);
+
+  $("library-count").textContent = who
+    ? `${rows.length} card${rows.length === 1 ? "" : "s"}, ${rows.reduce((n, r) => n + r.takes, 0)} takes (shared phrases aren't listed)`
+    : "";
+  if (!rows.length) {
+    ul.replaceChildren(el("li", { class: "muted" }, who
+      ? `No card readings by ${libraryReader} yet.`
+      : "Nothing recorded yet. Look up a card to start."));
+    return;
+  }
+  ul.replaceChildren(...rows.map(({ item, keys, takes }) => {
     const oracle = item.scope === "oracle";
     const c = (oracle ? oracleCache : cardCache).get(item.id);
-    const keys = [...new Set(Object.keys(item.readings).map(readingName))].join(", ");
+    const names = [...new Set(keys.map(readingName))].join(", ");
     const where = oracle
       ? "Shared readings"
       : c && `${c.set.toUpperCase()} #${c.collector_number} · ${c.lang}`;
@@ -1090,8 +1111,10 @@ async function loadLibrary() {
         onclick: guard(async () => show(c ?? remember(await resolve({ id: item.id })))),
       },
         el("span", { class: "name" }, c ? (oracle ? c.name : displayName(c)) : item.id),
-        el("span", { class: "meta" }, [where, keys].filter(Boolean).join(" · ")),
-        readingCountBadge(Object.keys(item.readings).length, item.notes),
+        el("span", { class: "meta" }, [where, names].filter(Boolean).join(" · ")),
+        who
+          ? readingCountBadge(takes, item.notes, `${takes} take${takes === 1 ? "" : "s"} by ${libraryReader}`)
+          : readingCountBadge(keys.length, item.notes),
       ),
     );
   }));
@@ -1117,6 +1140,13 @@ async function loadReaders() {
       value: r.reader,
       selected: readerKey(r.reader) === readerKey(voice),
     }, `${r.reader} (${r.takes} take${r.takes === 1 ? "" : "s"})`)),
+  );
+  // The Library's Speaker filter lists the same people (keeping a remembered one).
+  const speakers = readers.filter((r) => r.takes > 0).map((r) => r.reader);
+  if (libraryReader && !speakers.some((n) => readerKey(n) === readerKey(libraryReader))) speakers.push(libraryReader);
+  $("library-reader").replaceChildren(
+    el("option", { value: "" }, "Everyone"),
+    ...speakers.map((n) => el("option", { value: n, selected: readerKey(n) === readerKey(libraryReader) }, n)),
   );
 }
 
@@ -1149,6 +1179,13 @@ $("lock").addEventListener("click", () => {
   if (recording) stopRecording();
   lock();
   say("Editing locked.");
+});
+
+$("library-reader").addEventListener("change", () => {
+  libraryReader = $("library-reader").value;
+  if (libraryReader) localStorage.setItem("libraryReader", libraryReader);
+  else localStorage.removeItem("libraryReader");
+  renderLibrary();
 });
 
 $("voice").addEventListener("change", () => {
