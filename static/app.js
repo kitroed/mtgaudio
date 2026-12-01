@@ -1244,6 +1244,38 @@ $("notes").addEventListener("keydown", (e) => {
   }
 });
 $("refresh").addEventListener("click", guard(loadLibrary));
+
+// The title goes back to the start: no card open, take lists collapsed, scrolled
+// to the top. In-page, so the library and settings don't reload; a modified click
+// (new tab, etc.) follows the link as usual.
+function goHome() {
+  if (recording) {
+    say("Stop the current recording first.", true);
+    return;
+  }
+  if (notesDirty() && !confirm("Discard unsaved notes?")) return;
+  current = null;
+  printingStatus = null;
+  printCount = null;
+  savedNotes = "";
+  $("notes").value = "";
+  openTakes.clear();
+  openOverrides.clear();
+  $("card").hidden = true;
+  $("faces").replaceChildren();
+  $("prints-section").hidden = true;
+  $("prints").replaceChildren();
+  history.replaceState(null, "", location.pathname);
+  say("");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  $("q").focus({ preventScroll: true });
+}
+
+$("home").addEventListener("click", (e) => {
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  goHome();
+});
 window.addEventListener("beforeunload", (e) => {
   if (notesDirty() || recording) e.preventDefault();
 });
