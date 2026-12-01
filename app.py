@@ -49,6 +49,7 @@ Resolving what to play for face i of a printing (face_refs):
 
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -403,21 +404,75 @@ STATIC = Path(app.static_folder)
 VERSIONED_ASSETS = ("app.js", "style.css")
 
 
-@app.get("/")
-def index():
-    """The page, with ?v=<content hash> on its JS and CSS.
+SITE = "MTG Card Readings"
+SITE_DESCRIPTION = "Spoken readings of Magic cards, recorded piece by piece and shared across printings."
+THEME_COLOR = "#3451c7"  # --accent in style.css; Discord uses it for the preview's edge
+
+
+def page(title: str = SITE, description: str = SITE_DESCRIPTION, image: str | None = None) -> Response:
+    """The page, with link-preview tags and ?v=<content hash> on its JS and CSS.
 
     Proxies like Nginx Proxy Manager ("Cache Assets") cache .js/.css for a long
     time regardless of our headers; a new URL per version makes redeploys show
-    up on the next reload.
+    up on the next reload. Discord, Slack and the like read the og: tags without
+    running any JavaScript, so a card's preview has to come from the server.
     """
-    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    doc = (STATIC / "index.html").read_text(encoding="utf-8")
     for name in VERSIONED_ASSETS:
         digest = hashlib.sha256((STATIC / name).read_bytes()).hexdigest()[:12]
-        html = html.replace(f'"/static/{name}"', f'"/static/{name}?v={digest}"')
-    resp = Response(html, mimetype="text/html")
+        doc = doc.replace(f'"/static/{name}"', f'"/static/{name}?v={digest}"')
+    tags = [("og:site_name", SITE), ("og:type", "website"), ("og:title", title), ("og:description", description)]
+    if image:
+        tags.append(("og:image", image))
+    meta = "".join(f'  <meta property="{k}" content="{html.escape(v)}">\n' for k, v in tags)
+    meta += f'  <meta name="theme-color" content="{THEME_COLOR}">\n'
+    if title != SITE:
+        doc = doc.replace(f"<title>{SITE}</title>", f"<title>{html.escape(title)} · {SITE}</title>", 1)
+    doc = doc.replace("</head>", meta + "</head>", 1)
+    resp = Response(doc, mimetype="text/html")
     resp.headers["Cache-Control"] = "no-cache"
     return resp
+
+
+@app.get("/")
+def index():
+    return page()
+
+
+def names_list(names: list[str]) -> str:
+    """"A", "A and B", "A, B and C"."""
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def card_preview(sid: str) -> dict | None:
+    """A printing's link preview: its name, who reads it, what's recorded, its image.
+
+    The readers are the ones you hear by default: whoever reads each face's card
+    text and flavor text (see card_and_flavor). None if Scryfall can't be reached.
+    """
+    try:
+        summary, refs = printing_info(sid)
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        return None
+    readers: dict[str, str] = {}
+    has_text = has_flavor = False
+    for face in refs:
+        has_text |= bool(card_text(face)[0])
+        has_flavor |= find_slot(face["flavor"]) is not None
+        for _, take in card_and_flavor(face)[0]:
+            if name := " ".join((take.meta.get("reader") or "").split()):
+                readers.setdefault(reader_key(name), name)
+    recorded = {(True, True): "Card text and flavor text", (True, False): "Card text",
+                (False, True): "Flavor text", (False, False): "Not recorded yet"}[has_text, has_flavor]
+    parts = [f"Read by {names_list(list(readers.values()))}" if readers else None, recorded, summary["where"]]
+    return {"title": summary["name"], "description": " · ".join(filter(None, parts)), "image": summary["image"]}
+
+
+@app.get("/card/<sid>")
+def card_page(sid):
+    """The page, opened on one printing, with a link preview for it."""
+    preview = card_preview(valid_id(sid))
+    return page(**preview) if preview else page()
 
 
 @app.get("/api/config")
@@ -728,14 +783,32 @@ def find_slot(refs: list[Ref]) -> tuple[Ref, Slot] | None:
     return None
 
 
+def card_summary(card: dict) -> dict:
+    """What a link preview says about a printing: its name, where it's from, its image."""
+    faces = card.get("card_faces") or [card]
+    lang = card.get("lang", "en")
+    printed = card.get("printed_name") or " // ".join(f["printed_name"] for f in faces if f.get("printed_name"))
+    where = f"{card.get('set_name')} ({card.get('set', '').upper()}) #{card.get('collector_number')}"
+    return {
+        "name": f"{printed} ({card['name']})" if printed and lang != "en" else card["name"],
+        "where": where if lang == "en" else f"{where} · {lang}",
+        "image": (card.get("image_uris") or faces[0].get("image_uris") or {}).get("normal"),
+    }
+
+
 @lru_cache(maxsize=4096)
-def printing_refs(sid: str) -> tuple[dict, ...]:
-    """face_refs() for a printing, from Scryfall.
+def printing_info(sid: str) -> tuple[dict, tuple[dict, ...]]:
+    """What we need from Scryfall about a printing: card_summary() and face_refs().
 
     Cached for the life of the process (a redeploy clears it); failures raise, so
     they aren't cached.
     """
-    return tuple(face_refs(fetch_card(sid)))
+    card = fetch_card(sid)
+    return card_summary(card), tuple(face_refs(card))
+
+
+def printing_refs(sid: str) -> tuple[dict, ...]:
+    return printing_info(sid)[1]
 
 
 PLAY_KEY_RE = re.compile(rf"([0-9])-(text|all|flavor|{'|'.join(PIECES)})")

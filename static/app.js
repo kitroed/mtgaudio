@@ -487,7 +487,7 @@ async function show(card) {
   $("sid").textContent = card.id;
   $("sf").href = card.scryfall_uri;
   $("faces").replaceChildren();
-  history.replaceState(null, "", `#${card.id}`);
+  history.replaceState(null, "", `/card/${card.id}`);  // shareable, with a link preview
 
   await Promise.all([refreshStatus(), loadNotes(), loadPrints(card), loadPrinted(card)]);
 }
@@ -1286,7 +1286,7 @@ function goHome() {
   $("faces").replaceChildren();
   $("prints-section").hidden = true;
   $("prints").replaceChildren();
-  history.replaceState(null, "", location.pathname);
+  history.replaceState(null, "", "/");
   say("");
   window.scrollTo({ top: 0, behavior: "smooth" });
   $("q").focus({ preventScroll: true });
@@ -1304,5 +1304,6 @@ window.addEventListener("beforeunload", (e) => {
 guard(loadSettings)();
 guard(loadLibrary)();
 guard(loadReaders)();
-const initial = location.hash.slice(1).match(UUID_EXACT);
+// /card/<id>, or an older #<id> link.
+const initial = (location.pathname.match(/^\/card\/([^/]+)$/)?.[1] ?? location.hash.slice(1)).match(UUID_EXACT);
 if (initial) guard(async () => show(await resolve({ id: initial[0].toLowerCase() })))();

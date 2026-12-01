@@ -216,8 +216,9 @@ text. A non-English printing needs readings in its own language for its card
 text to count as covered. The **Library** lists every card with readings
 (shared phrases aren't listed). Its **Speaker** menu narrows it to the cards
 one reader recorded takes for, listing just their readings and counting their
-takes. Pages are deep-linkable as
-`http://127.0.0.1:5050/#<scryfall-id>`.
+takes. Each printing has its own page at `/card/<scryfall-id>`, which is what
+the address bar shows while a card is open (older `/#<scryfall-id>` links
+still work).
 
 ## Storage
 
@@ -324,6 +325,17 @@ once per printing and remembers the answer until it restarts. The page's
 **🔗 Link** buttons use these URLs.
 
 ## Linking and embedding
+
+To share a card, copy the address bar while it's open: `/card/<scryfall-id>`.
+Discord, Slack and other apps that show link previews get the card's name,
+who reads it, what's recorded, its set and number, and the card image, e.g.
+"Krenko, Mob Boss · Read by Dylan Kreibaum · Card text and flavor text ·
+Foundations (FDN) #204". The readers named are the ones you hear by default
+(see [Which reading plays](#which-reading-plays-for-a-printing)). Previews are
+built by the server, because these apps don't run the page's JavaScript; old
+`/#<id>` links open the card but get only the site's generic preview. Apps
+cache previews, so a link shared before more was recorded may keep its old
+description.
 
 Every audio URL is public, and you can link to it or embed it directly:
 
