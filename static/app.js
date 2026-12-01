@@ -783,7 +783,7 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
   const credit = take && [
     take.reader && `Read by ${take.reader}`,
     take.license,
-    take.recorded_at?.slice(0, 10),
+    localTime(take.recorded_at),
     reading.takes.length > 1 ? `1 of ${reading.takes.length} takes` : null,
   ].filter(Boolean).join(" · ");
 
@@ -818,7 +818,7 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
       "aria-label": `${label}: recording`,
       src: takeUrl(scope, id, key, take),
     }) : null,
-    credit ? el("p", { class: "credit muted" }, credit) : null,
+    credit ? el("p", { class: "credit muted", title: localTime(take.recorded_at, true) }, credit) : null,
     reading && (reading.takes.length > 1 || canEdit()) ? renderTakes(slot, take) : null,
     el("div", { class: "row edit-only" },
       el("button", {
@@ -851,7 +851,7 @@ function renderTakes(slot, playing) {
     el("summary", {}, n === 1 ? "1 take" : `${n} takes`),
     el("ol", {}, ...reading.takes.map((t) => el("li", { class: t === playing ? "take playing" : "take" },
       el("div", { class: "take-head" },
-        el("span", {}, [t.reader || "Unnamed reader", t.recorded_at?.slice(0, 10), t.license].filter(Boolean).join(" · ")),
+        el("span", { title: localTime(t.recorded_at, true) }, [t.reader || "Unnamed reader", localTime(t.recorded_at), t.license].filter(Boolean).join(" · ")),
         t === def ? el("span", { class: "badge" }, reading.chosen ? "Chosen" : n > 1 ? "Newest, plays" : "Plays") : null,
         t === playing && t !== def ? el("span", { class: "badge" }, "Your preferred voice") : null,
       ),
@@ -966,7 +966,7 @@ function setRecordButton(slotId, on) {
 
 async function deleteTake(slot, take) {
   const who = take.reader ? `${take.reader}'s take` : "this take";
-  const when = take.recorded_at ? ` from ${take.recorded_at.slice(0, 10)}` : "";
+  const when = take.recorded_at ? ` from ${localTime(take.recorded_at)}` : "";
   const last = slot.reading.takes.length === 1;
   const shared = last && slot.scope !== "printing" ? ` It's the only take, shared by ${sharedBy(slot)}.` : "";
   if (!confirm(`Delete ${who}${when} (${slot.label.toLowerCase()})?${shared}`)) return;
@@ -1176,7 +1176,19 @@ function timeAgo(iso) {
     const next = unit === "minute" ? 3600 : unit === "hour" ? 86400 : 7 * 86400;
     if (-secs < next) return fmt.format(Math.round(secs / size), unit);
   }
-  return new Date(iso).toLocaleDateString();
+  return localTime(iso);
+}
+
+// A timestamp (stored in UTC) in the browser's own time zone: "Nov 30, 7:54 PM",
+// with the year when it isn't this year. full=true gives the long form with the
+// time zone, for tooltips: "Sunday, November 30, 2026 at 7:54:12 PM PST".
+function localTime(iso, full = false) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  if (full) return d.toLocaleString(undefined, { dateStyle: "full", timeStyle: "long" });
+  const year = d.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {};
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", ...year });
 }
 
 function renderActivity() {
@@ -1195,7 +1207,7 @@ function renderActivity() {
     },
       el("span", { class: "name" }, a.card ?? "Shared phrases"),
       el("span", { class: "meta" }, `${a.reader || "Unnamed reader"} · ${a.what.join(", ")}`),
-      el("time", { class: "when muted", datetime: a.end, title: new Date(a.end).toLocaleString() }, timeAgo(a.end)),
+      el("time", { class: "when muted", datetime: a.end, title: localTime(a.end, true) }, timeAgo(a.end)),
     ),
   )));
   $("activity-more").hidden = activity.length <= activityShown;
