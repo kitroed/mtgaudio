@@ -128,7 +128,7 @@ META_LIMITS = {"text": 20_000, "reader": 200, "license": 100}
 # be re-encoded later. Without ffmpeg (e.g. running locally), uploads are stored
 # as they are.
 FFMPEG = shutil.which("ffmpeg")
-MP3_ARGS = ["-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "96k"]  # mono speech
+MP3_ARGS = ["-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k"]  # mono speech; at 96k the encoder pushed peaks up to 0.9 dB past the limiter
 FFMPEG_TIMEOUT = 300
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_NOTES_BYTES = 1024 * 1024
@@ -355,7 +355,7 @@ def source_files(folder: Path, key: str) -> list[Path]:
 # that only stops clipping. The finished MP3 is measured, and the make-up gain (and,
 # if the encoder pushed a peak over the ceiling, the limiter) corrected and the take
 # re-encoded until it lands on the target.
-PROCESS_VERSION = 3
+PROCESS_VERSION = 4
 TARGET_LUFS = -15.0       # finished loudness
 CEILING_DBTP = -0.1       # finished peak: the limiter is there to stop clipping, not to add loudness
 PRE_LUFS = -18.0          # level going into the compressor, so its threshold means the same for every take

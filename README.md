@@ -174,7 +174,7 @@ name in a menu fall back to the usual takes.
 3. Press **Record** (your browser asks for the microphone) or **Upload** an
    existing file (mp3, m4a, ogg, opus, webm, wav or flac, up to 50 MB). The
    server levels and trims it (see [Levels and silence](#levels-and-silence))
-   and converts it to MP3 (mono, 96 kbps) so links and embeds play on any
+   and converts it to MP3 (mono, 128 kbps) so links and embeds play on any
    device. It keeps the original file alongside. Running locally without
    ffmpeg, files are stored as uploaded.
 
