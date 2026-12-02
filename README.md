@@ -185,8 +185,11 @@ saved, so pieces sound alike alone and joined into a whole card:
 
 - **Trimmed:** silence at the start and end is cut, keeping 0.15 s before the
   speech and 0.25 s after, so the pauses between joined pieces are even.
-  Silence is judged after levelling to −18 LUFS. If less than 0.3 s of sound
-  is found (or a noisy recording never goes quiet), nothing is trimmed.
+  Silence is judged after levelling to −18 LUFS, and only above 150 Hz: some
+  recordings open with a low rumble that dies away before the first word, and
+  it's cut with the silence. If less than 0.3 s of sound is found (or a noisy
+  recording never goes quiet), nothing is trimmed. A cut edge fades in over
+  0.1 s, or out over 0.15 s, inside the silence kept there.
 - **Levelled** to −18 LUFS with one gain for the whole take. Boosts stop at
   +20 dB, so a near-silent take doesn't turn into loud hiss.
 - **Lightly compressed:** a fast 3:1 compressor above −12 dBFS takes about
@@ -196,9 +199,13 @@ saved, so pieces sound alike alone and joined into a whole card:
   if it missed the loudness by more than 0.3 LU (with the gain corrected), or
   if the encoder pushed a peak over −0.1 dBTP (with the limiter lowered by as
   much, for that take only).
-- **Checked for a voice:** a take whose loudest moments stay under −50 LUFS
-  (or that's silent) is marked **blank**. Quiet speech measures −46 or louder;
-  a recording with nobody speaking, about −55. A blank take never plays while
+- **Checked for a voice:** a take is marked **blank** if it's silent, or its
+  loudest moments stay under −50 LUFS and rise less than 20 dB above its
+  quiet parts (or stay under −70 whatever their shape). Loudness alone can't
+  tell: with a quiet microphone and the browser's noise suppression, speech
+  can measure −53 to −66, as quiet as an empty room, but it rises 26 dB or
+  more above the near-silence between words; a recording with nobody
+  speaking measured −55 and only 17 dB above its floor. A blank take never plays while
   the slot has a take with a voice in it, and it's left out of the activity
   feed. Right after recording one, the page offers to delete it; otherwise it
   shows "No voice?" in the takes list.
@@ -207,7 +214,7 @@ What was done is saved with the take, under `"processing"` (and served at
 `/api/<scope>/<id>/audio/<key>/<take>/info`): its measured loudness, the
 levelling gain, its loudness after the compressor, the make-up gain, the
 limiter's ceiling, what was trimmed, its original length, how loud its loud
-parts are, whether it's blank, and the finished file's loudness and true peak
+and quiet parts are, whether it's blank, and the finished file's loudness and true peak
 (`"output"`). `"passes"` lists each encode's make-up gain, ceiling and result;
 `"stop"` says why they ended: `target`, `squash` (more gain would only have
 gone into the limiter, so it backed off), `cap` (make-up gain at its +12 dB

@@ -356,7 +356,7 @@ def source_files(folder: Path, key: str) -> list[Path]:
 # that only stops clipping. The finished MP3 is measured, and the make-up gain (and,
 # if the encoder pushed a peak over the ceiling, the limiter) corrected and the take
 # re-encoded until it lands on the target.
-PROCESS_VERSION = 4
+PROCESS_VERSION = 5
 TARGET_LUFS = -15.0       # finished loudness
 CEILING_DBTP = -0.1       # finished peak: the limiter is there to stop clipping, not to add loudness
 PRE_LUFS = -18.0          # level going into the compressor, so its threshold means the same for every take
@@ -368,10 +368,20 @@ MAX_PASSES = 5            # encodes to try reaching it
 MIN_RESPONSE = 0.5        # if a boost raises the loudness by less than this share of it,
                           # the limiter is absorbing the rest: stop rather than squash
 SILENCE_DB = -45          # at PRE_LUFS, quieter than this counts as silence
+# Speech is found in this band only: some recordings open with low rumble (40-150 Hz)
+# that dies away before the first word, and has next to nothing above it.
+SPEECH_BAND = "highpass=f=150,highpass=f=150"
 KEEP_BEFORE, KEEP_AFTER = 0.15, 0.25  # seconds of silence kept around the speech
+FADE_IN, FADE_OUT = 0.1, 0.15         # seconds faded at a trimmed edge, inside the silence kept there,
+                                      # so what's left of any room noise doesn't start or stop abruptly
 MIN_SPEECH = 0.3          # find less sound than this and nothing is trimmed
-NO_VOICE_LUFS = -50.0     # a take whose loud parts are quieter than this has no voice in it: it's
-                          # flagged "blank" (quiet speech measured -46 or louder; a blank take -55)
+# A take with no voice in it is flagged "blank". Loudness alone can't tell: a quiet microphone
+# with the browser's noise suppression gives speech as quiet as an empty room's hiss (loud parts
+# -53 to -66 LUFS), but speech rises well above its own floor (26 dB or more) and hiss doesn't
+# (a blank take: 17 dB). So a take is blank if it's quiet and flat, or quieter still.
+NO_VOICE_LUFS = -50.0     # loud parts quieter than this, and
+VOICE_RISE_DB = 20.0      # less than this above the quiet parts: no voice
+NOTHING_LUFS = -70.0      # loud parts quieter than this: no voice, whatever their shape
 MONO = "aresample=48000,aformat=channel_layouts=mono"  # measure what's played: mono
 
 
@@ -389,8 +399,10 @@ def process_settings() -> dict:
         "ffmpeg": ffmpeg_version(), "target_lufs": TARGET_LUFS, "ceiling_dbtp": CEILING_DBTP,
         "pre_lufs": PRE_LUFS, "max_gain_db": MAX_GAIN_DB, "max_makeup_db": MAX_MAKEUP_DB,
         "compressor": COMPRESSOR, "tolerance_lu": LOUDNESS_TOLERANCE, "max_passes": MAX_PASSES,
-        "min_response": MIN_RESPONSE, "silence_db": SILENCE_DB, "keep": [KEEP_BEFORE, KEEP_AFTER],
-        "min_speech": MIN_SPEECH, "no_voice_lufs": NO_VOICE_LUFS, "mp3": " ".join(MP3_ARGS),
+        "min_response": MIN_RESPONSE, "silence_db": SILENCE_DB, "speech_band": SPEECH_BAND,
+        "keep": [KEEP_BEFORE, KEEP_AFTER], "fade": [FADE_IN, FADE_OUT],
+        "min_speech": MIN_SPEECH, "no_voice_lufs": NO_VOICE_LUFS,
+        "voice_rise_db": VOICE_RISE_DB, "nothing_lufs": NOTHING_LUFS, "mp3": " ".join(MP3_ARGS),
     }
 
 
@@ -402,10 +414,10 @@ def ffmpeg_log(src: Path, graph: str) -> str:
     ).stderr.decode(errors="replace")
 
 
-def measure_loudness(src: Path, chain: str = "") -> tuple[float | None, float | None, float | None]:
+def measure_loudness(src: Path, chain: str = "") -> tuple[float | None, float | None, float | None, float | None]:
     """src's integrated loudness in LUFS (None if silent), true peak in dBTP, and how
-    loud its loud parts are (the 95th percentile of its momentary loudness, in LUFS;
-    None if there's nothing to measure), after an optional filter chain."""
+    loud its loud and quiet parts are (the 95th and 10th percentiles of its momentary
+    loudness, in LUFS; None if there's nothing to measure), after an optional filter chain."""
     log = ffmpeg_log(src, f"{MONO},{chain + ',' if chain else ''}ebur128=peak=true")
     log, summary = log.rsplit("Summary:", 1) if "Summary:" in log else (log, "")
     i = re.search(r"I:\s+(-?[\d.]+) LUFS", summary)
@@ -414,22 +426,24 @@ def measure_loudness(src: Path, chain: str = "") -> tuple[float | None, float | 
     # ebur128 logs the momentary loudness every 0.1 s; -120 and below means nothing yet
     momentary = sorted(v for m in re.findall(r"\bM:\s*(-?[\d.]+)", log) if (v := float(m)) > -120)
     loud_parts = round(momentary[int(len(momentary) * 0.95)], 1) if momentary else None
-    return loudness, round(float(tp[1]), 2) if tp else None, loud_parts
+    quiet_parts = round(momentary[int(len(momentary) * 0.10)], 1) if momentary else None
+    return loudness, round(float(tp[1]), 2) if tp else None, loud_parts, quiet_parts
 
 
 def level_and_trim(src: Path) -> dict:
     """How to process a take: its loudness, the levelling gain, and where its sound starts and ends.
 
-    {"version", "loudness" (LUFS, or None if silent), "loud_parts" (see measure_loudness),
-    "blank" (no voice in it: silent, or its loud parts are under NO_VOICE_LUFS),
+    {"version", "loudness" (LUFS, or None if silent), "loud_parts" and "quiet_parts"
+    (see measure_loudness), "blank" (no voice in it: see NO_VOICE_LUFS),
     "gain_db" (to PRE_LUFS), "trim": [start, end] in seconds, or None if nothing is
     trimmed, "duration"}. Raises CalledProcessError or TimeoutExpired on audio ffmpeg can't read.
     """
-    loudness, _, loud_parts = measure_loudness(src)
-    blank = loudness is None or (loud_parts is not None and loud_parts < NO_VOICE_LUFS)
+    loudness, _, loud_parts, quiet_parts = measure_loudness(src)
+    blank = loudness is None or loud_parts is None or loud_parts < NOTHING_LUFS or (
+        loud_parts < NO_VOICE_LUFS and loud_parts - quiet_parts < VOICE_RISE_DB)
     gain = round(min(PRE_LUFS - loudness, MAX_GAIN_DB), 2) if loudness is not None else 0.0
 
-    log = ffmpeg_log(src, f"{MONO},volume={gain}dB,silencedetect=noise={SILENCE_DB}dB:d=0.1")
+    log = ffmpeg_log(src, f"{MONO},volume={gain}dB,{SPEECH_BAND},silencedetect=noise={SILENCE_DB}dB:d=0.1")
     times = re.findall(r"time=(\d+):(\d+):([\d.]+)", log)
     duration = int(times[-1][0]) * 3600 + int(times[-1][1]) * 60 + float(times[-1][2]) if times else None
     starts = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", log)]
@@ -443,7 +457,8 @@ def level_and_trim(src: Path) -> dict:
             start, end = max(0.0, sound_from - KEEP_BEFORE), min(duration, sound_to + KEEP_AFTER)
             if start > 0.01 or end < duration - 0.01:
                 trim = [round(start, 3), round(end, 3)]
-    return {"version": PROCESS_VERSION, "loudness": loudness, "loud_parts": loud_parts, "blank": blank,
+    return {"version": PROCESS_VERSION, "loudness": loudness, "loud_parts": loud_parts,
+            "quiet_parts": quiet_parts, "blank": blank,
             "gain_db": gain, "trim": trim, "duration": round(duration, 3) if duration else None}
 
 
@@ -467,13 +482,21 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
         src, out = Path(tmp) / f"in{ext}", Path(tmp) / "out.mp3"
         src.write_bytes(data)
         info = level_and_trim(src)
-        trim = f"atrim=start={info['trim'][0]}:end={info['trim'][1]},asetpts=PTS-STARTPTS," if info["trim"] else ""
+        trim = ""
+        if info["trim"]:
+            start, end = info["trim"]
+            trim = f"atrim=start={start}:end={end},asetpts=PTS-STARTPTS,"
+            # Fade only an edge that was cut: only there is all of KEEP_BEFORE/AFTER silence.
+            if start > 0.01:
+                trim += f"afade=t=in:d={FADE_IN},"
+            if info["duration"] and end < info["duration"] - 0.01:
+                trim += f"afade=t=out:st={end - start - FADE_OUT:.3f}:d={FADE_OUT},"
         chain = f"{MONO},{trim}volume={info['gain_db']}dB"
         sound = info["loudness"] is not None
         makeup, ceiling, compressed = 0.0, CEILING_DBTP, None
         if sound:
             chain += f",{COMPRESSOR}"
-            compressed, _, _ = measure_loudness(src, chain)
+            compressed, *_ = measure_loudness(src, chain)
             makeup = min(TARGET_LUFS - compressed, MAX_MAKEUP_DB) if compressed is not None else 0.0
         passes = []    # {"makeup_db", "ceiling_db", "loudness", "true_peak"}, each encode
         settled = None  # why the loudness is as close as it'll get: "squash" or "cap"
@@ -484,7 +507,7 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
                  "-af", f"{chain},volume={makeup:.2f}dB,{limiter(ceiling)}", *MP3_ARGS, str(out)],
                 check=True, capture_output=True, timeout=FFMPEG_TIMEOUT,
             )
-            loudness, peak, _ = measure_loudness(out)
+            loudness, peak, *_ = measure_loudness(out)
             passes.append({"makeup_db": round(makeup, 2), "ceiling_db": round(ceiling, 2),
                            "loudness": loudness, "true_peak": peak})
             silent = not sound or loudness is None

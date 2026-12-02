@@ -942,7 +942,11 @@ function takeInfoRows(info, url) {
   row("Trimmed", p.trim && p.duration
     ? `${p.trim[0].toFixed(2)} s from the start, ${(p.duration - p.trim[1]).toFixed(2)} s from the end (of ${p.duration.toFixed(1)} s)`
     : "nothing");
-  if (p.loud_parts != null) row("Voice check", `loudest moments ${db(p.loud_parts)} LUFS` + (p.blank ? " — too quiet to be a voice" : ""));
+  if (p.loud_parts != null) {
+    row("Voice check", `loudest moments ${db(p.loud_parts)} LUFS` +
+      (p.quiet_parts != null ? `, ${(p.loud_parts - p.quiet_parts).toFixed(0)} dB above the quiet parts` : "") +
+      (p.blank ? " — no voice found" : ""));
+  }
   if (p.passes) {
     row("Encodes", `${p.passes.length} (${STOP_TEXT[p.stop] ?? p.stop})`);
   }
