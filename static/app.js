@@ -546,8 +546,7 @@ async function loadPrinted(card) {
   if (card.lang !== "en" || printedCache.has(card.id)) return;
   let faces = null;
   try {
-    // v=2: browsers may hold the earlier response, with MTGJSON's stray "\\r"s, for a day.
-    const r = await fetch(`/api/printing/${card.id}/printed?set=${encodeURIComponent(card.set)}&v=2`);
+    const r = await fetch(`/api/printing/${card.id}/printed?set=${encodeURIComponent(card.set)}`);
     if (r.ok) faces = (await r.json()).faces;
   } catch {
     // network trouble: carry on without it
