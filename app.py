@@ -1831,7 +1831,7 @@ def activity():
 # --- download ----------------------------------------------------------------
 
 EXPORT = DATA / "cache" / "export"
-EXPORT_VERSION = 1           # bump when what goes in the zip changes
+EXPORT_VERSION = 2           # bump when what goes in the zip changes
 EXPORT_NAME = "mtg-card-readings"
 FAN_CONTENT_NOTICE = (f"{SITE} is unofficial Fan Content permitted under the Fan Content Policy. "
                       "Not approved/endorsed by Wizards. Portions of the materials used are property "
@@ -1840,7 +1840,7 @@ EXPORT_README = """{site}
 {rule}
 
 Spoken readings of Magic: The Gathering card text, from {base}/
-Downloaded {date}: {takes} takes by {readers} readers.
+Readings as of {date}: {takes} takes by {readers} readers.
 
 What's here
 -----------
