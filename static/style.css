@@ -242,6 +242,11 @@ ul.list .meta { color: var(--muted); font-size: 13px; flex: 1; }
 main { padding-bottom: 48px; }
 
 @media (max-width: 680px) {
+  /* The search box gets its own line and the buttons share the next, so the
+     header never runs off the side (which makes phones zoom the page out). */
+  #search { flex-wrap: wrap; }
+  #q { flex: 1 1 100%; min-width: 0; }
+  #search button { flex: 1; white-space: nowrap; }
   #card { grid-template-columns: 1fr; }
   #flavor { grid-template-columns: 1fr; }
   #flavor-img-link { max-width: 300px; }
