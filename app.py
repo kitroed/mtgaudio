@@ -121,7 +121,7 @@ AUDIO_TYPES = {
     ".wav": "audio/wav",
     ".flac": "audio/flac",
 }
-META_LIMITS = {"text": 20_000, "reader": 200, "license": 100}
+META_LIMITS = {"text": 20_000, "reader": 200, "license": 100, "capture": 2000}
 
 # Readings are converted to MP3 so links and embeds play everywhere (webm and
 # ogg don't, on some devices). The upload is kept as <take>.source.<ext> so it can
@@ -589,6 +589,31 @@ def reader_param() -> str:
     return reader_key(reader)
 
 
+MIC_KEYS = ("noiseSuppression", "echoCancellation", "autoGainControl")
+
+
+def capture_settings(raw: str) -> dict | None:
+    """How the browser recorded a take, as the page sends it (JSON): {"browser", "requested":
+    {MIC_KEYS: bool}, "applied": {MIC_KEYS: bool, "channelCount", "sampleRate"}}. Anything
+    else is dropped; None if there's nothing usable (an uploaded file has none)."""
+    try:
+        data = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    if isinstance(b := data.get("browser"), str) and b.strip():
+        out["browser"] = " ".join(b.split())[:40]
+    for part, extra in (("requested", ()), ("applied", ("channelCount", "sampleRate"))):
+        given = data.get(part) if isinstance(data.get(part), dict) else {}
+        kept = {k: given[k] for k in MIC_KEYS if isinstance(given.get(k), bool)}
+        kept.update({k: given[k] for k in extra if type(given.get(k)) is int and 0 < given[k] <= 384_000})
+        if kept:
+            out[part] = kept
+    return out or None
+
+
 def form_field(name: str) -> str:
     value = request.form.get(name, "")
     if len(value) > META_LIMITS[name]:
@@ -833,11 +858,12 @@ def get_take(scope, sid, key, take):
 
 @app.get(f"/api/{SCOPE}/<sid>/audio/<key>/<take>/info")
 def get_take_info(scope, sid, key, take):
-    """A take's details, with how its audio was processed ("processing", see process_audio)
-    and its original upload ("original": {"type", "bytes"}, or None if none was kept)."""
+    """A take's details, with how its audio was processed ("processing", see process_audio),
+    how the browser recorded it ("capture", see capture_settings, or None) and its
+    original upload ("original": {"type", "bytes"}, or None if none was kept)."""
     found = find_take(scope, sid, key, take)
     original = original_of(found)
-    return {**found.info(), "processing": found.meta.get("processing"),
+    return {**found.info(), "processing": found.meta.get("processing"), "capture": found.meta.get("capture"),
             "original": {"type": original.suffix[1:], "bytes": original.stat().st_size} if original else None}
 
 
@@ -882,6 +908,8 @@ def put_audio(scope, sid, key):
         "license": form_field("license").strip() or DEFAULT_LICENSE,
         "recorded_at": now.isoformat(timespec="seconds"),
     }
+    if capture := capture_settings(form_field("capture")):
+        meta["capture"] = capture
 
     if (m := HASHED_KEY_RE.fullmatch(key)) and text_key(m[1], meta["text"]) != key:
         abort(400, description="the text doesn't match this reading's key")

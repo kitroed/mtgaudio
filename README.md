@@ -185,6 +185,10 @@ saved, so pieces sound alike alone and joined into a whole card. The page
 records with the browser's noise suppression and echo cancellation but
 without its automatic gain control, which turns a quiet microphone up while
 the reader speaks, so a take (and any hum in it) gets louder as it goes.
+With the password, **Mic settings** next to the reader credit turns each of
+the three on or off for this browser. What the browser actually applied is
+saved with the take (`"capture"`: the browser, what was asked for and what
+was applied, with channels and sample rate) and shown in its Sound details.
 
 - **High-passed** at 80 Hz, which takes out mains hum and rumble; speech
   loses about 0.3 dB.
@@ -474,12 +478,12 @@ preview.
 | GET | `/api/readers` | everyone who has recorded a take, most takes first: `[{"reader", "takes"}]` |
 | GET | `/api/<scope>/<id>/audio/<key>` | the take that plays (`?reader=Name` to prefer a reader); supports Range requests, so players can seek |
 | GET | `/api/<scope>/<id>/audio/<key>/<take>` | one take |
-| GET | `/api/<scope>/<id>/audio/<key>/<take>/info` | one take's details, with how it was processed (`processing`) and its original upload's `type` and `bytes` (`original`, or null) |
+| GET | `/api/<scope>/<id>/audio/<key>/<take>/info` | one take's details, with how it was processed (`processing`), how the browser recorded it (`capture`, or null) and its original upload's `type` and `bytes` (`original`, or null) |
 | GET | `/api/<scope>/<id>/audio/<key>/<take>/original` | one take's original upload, as a download |
 | GET | `/api/printing/<id>/printed?set=<code>` | an English printing's printed wording from MTGJSON: `{"faces": [{"text", "type"}, …]}` |
 | GET | `/api/printing/<id>/play/<face>-<slot>` | 302 to the audio this printing plays: `text` (whole card), `all` (whole card, then flavor text), a piece, or `flavor`. `?reader=Name` prefers that reader's takes |
 | GET | `/api/joined/<id>` | a whole card joined from its pieces (immutable) |
-| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`; adds a take and returns the status plus `take`, the new take's ID. For hashed keys, `text` must hash to the key |
+| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`, and optionally `capture` (JSON: how the browser recorded it); adds a take and returns the status plus `take`, the new take's ID. For hashed keys, `text` must hash to the key |
 | PUT | `/api/<scope>/<id>/choose/<key>` | JSON `{"take": ID, "by": name}` makes that take the one that plays; `{"take": null}` lets the newest play |
 | DELETE | `/api/<scope>/<id>/audio/<key>/<take>` | removes one take (and the choice, if it was the chosen one) |
 | GET / PUT | `/api/<scope>/<id>/notes` | raw Markdown; PUT with a blank body deletes the notes (printing and oracle only) |

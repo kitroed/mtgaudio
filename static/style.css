@@ -210,3 +210,11 @@ main { padding-bottom: 48px; }
 .feed-link, h3 .muted { font-size: 12px; font-weight: normal; letter-spacing: normal; text-transform: none; margin-left: 6px; }
 ul.list .when { font-size: 13px; white-space: nowrap; }
 #activity-more { margin-top: 6px; }
+
+details.mic { position: relative; font-size: 13px; }
+details.mic summary { cursor: pointer; color: var(--muted); }
+.mic-options { position: absolute; z-index: 5; margin-top: 6px; padding: 10px 12px; min-width: 260px; max-width: 320px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,.12);
+  display: flex; flex-direction: column; gap: 6px; }
+.mic-options label { display: flex; gap: 6px; align-items: center; }
+.mic-options p { margin: 2px 0 0; font-size: 12px; }

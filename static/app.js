@@ -30,6 +30,28 @@ const takeInfo = new Map();      // take URL -> its details from /info (a promis
 let voice = localStorage.getItem("voice") ?? "";  // the listener's preferred reader, or ""
 let withFlavor = localStorage.getItem("withFlavor") === "1";  // Whole card player adds the flavor text
 
+// The browser's processing of the microphone while recording, set under "Mic settings"
+// and remembered in this browser. Auto gain is off by default: with a quiet mic it turns
+// the level up while the reader speaks, so a take gets louder (and its hum with it) as it
+// goes; each take is levelled as a whole when it's saved instead.
+const MIC_OPTIONS = { noiseSuppression: true, echoCancellation: true, autoGainControl: false };
+const MIC_NAMES = { noiseSuppression: "noise suppression", echoCancellation: "echo cancellation", autoGainControl: "auto gain" };
+function micSettings() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("mic") || "{}"); } catch { /* ignore a bad value */ }
+  return Object.fromEntries(Object.entries(MIC_OPTIONS).map(([k, d]) => [k, typeof saved[k] === "boolean" ? saved[k] : d]));
+}
+
+// The browser and its major version, e.g. "Firefox 133", saved with a recording.
+function browserName() {
+  const ua = navigator.userAgent;
+  for (const [name, re] of [["Edge", /Edg\/(\d+)/], ["Firefox", /Firefox\/(\d+)/], ["Chrome", /Chrome\/(\d+)/], ["Safari", /Version\/(\d+).*Safari/]]) {
+    const m = ua.match(re);
+    if (m) return `${name} ${m[1]}`;
+  }
+  return "";
+}
+
 // --- what gets read ------------------------------------------------------------------
 
 // A card's text is recorded in pieces, read in this order. Name and rules text
@@ -912,6 +934,18 @@ function renderTakeInfo(url) {
   }, el("summary", {}, "Sound details"), body);
 }
 
+// "Firefox 133: noise suppression on, echo cancellation on, auto gain off (asked: on); 1 channel, 48 kHz"
+function captureText({ browser, requested = {}, applied = {} }) {
+  const opts = Object.keys(MIC_OPTIONS).filter((k) => k in applied || k in requested).map((k) => {
+    const on = k in applied ? applied[k] : requested[k];
+    const asked = k in applied && k in requested && applied[k] !== requested[k] ? ` (asked: ${requested[k] ? "on" : "off"})` : "";
+    return `${MIC_NAMES[k]} ${on ? "on" : "off"}${asked}`;
+  });
+  const fmt = [applied.channelCount && `${applied.channelCount} channel${applied.channelCount > 1 ? "s" : ""}`,
+               applied.sampleRate && `${applied.sampleRate / 1000} kHz`].filter(Boolean).join(", ");
+  return [browser, [opts.join(", "), fmt].filter(Boolean).join("; ")].filter(Boolean).join(": ");
+}
+
 function takeInfoRows(info, url) {
   const p = info.processing;
   const o = info.original;
@@ -942,6 +976,7 @@ function takeInfoRows(info, url) {
   row("Trimmed", p.trim && p.duration
     ? `${p.trim[0].toFixed(2)} s from the start, ${(p.duration - p.trim[1]).toFixed(2)} s from the end (of ${p.duration.toFixed(1)} s)`
     : "nothing");
+  if (info.capture) row("Recorded with", captureText(info.capture));
   if (p.loud_parts != null) {
     row("Voice check", `loudest moments ${db(p.loud_parts)} LUFS` +
       (p.quiet_parts != null ? `, ${(p.loud_parts - p.quiet_parts).toFixed(0)} dB above the quiet parts` : "") +
@@ -1005,12 +1040,13 @@ function confirmCaution(slot) {
   return !slot.caution || confirm(slot.caution);
 }
 
-async function uploadReading(slot, blob, filename, text) {
+async function uploadReading(slot, blob, filename, text, capture = null) {
   const form = new FormData();
   form.append("audio", blob, filename);
   form.append("text", text);
   form.append("reader", $("reader").value.trim());
   form.append("license", $("license").value.trim());
+  if (capture) form.append("capture", JSON.stringify(capture));
   say("Saving take…");
   const saved = await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}`, { method: "PUT", body: form });
   drafts.delete(slot.slotId);
@@ -1063,12 +1099,14 @@ async function toggleRecording(slot) {
   }
   if (!confirmCaution(slot)) return;
 
-  // No automatic gain control: with a quiet microphone it turns the level up while
-  // the reader speaks, so a take gets louder (and its hum with it) as it goes. Each
-  // take is levelled as a whole when it's saved instead.
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { autoGainControl: false, noiseSuppression: true, echoCancellation: true },
-  });
+  const requested = micSettings();
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: requested });
+  // What the browser actually applied (it may ignore a request), saved with the take.
+  const got = stream.getAudioTracks()[0]?.getSettings?.() ?? {};
+  const capture = { browser: browserName(), requested, applied: {} };
+  for (const k of [...Object.keys(MIC_OPTIONS), "channelCount", "sampleRate"]) {
+    if (got[k] !== undefined) capture.applied[k] = got[k];
+  }
   const type = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus"]
     .find((t) => MediaRecorder.isTypeSupported(t));
   const rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
@@ -1079,7 +1117,7 @@ async function toggleRecording(slot) {
     stream.getTracks().forEach((t) => t.stop());
     const mime = (rec.mimeType || type || "audio/webm").split(";")[0];
     const ext = mime.includes("mp4") ? "m4a" : mime.includes("ogg") ? "ogg" : "webm";
-    await uploadReading(slot, new Blob(chunks, { type: mime }), `recording.${ext}`, slot.getText());
+    await uploadReading(slot, new Blob(chunks, { type: mime }), `recording.${ext}`, slot.getText(), capture);
   });
 
   rec.start();
@@ -1423,6 +1461,14 @@ $("voice").addEventListener("change", () => {
   else localStorage.removeItem("voice");
   if (current && printingStatus) renderFaces();
 });
+
+for (const [k, on] of Object.entries(micSettings())) {
+  const box = $(`mic-${k}`);
+  box.checked = on;
+  box.addEventListener("change", () => {
+    localStorage.setItem("mic", JSON.stringify({ ...micSettings(), [k]: box.checked }));
+  });
+}
 
 for (const field of ["reader", "license"]) {
   $(field).addEventListener("change", () => localStorage.setItem(field, $(field).value.trim()));

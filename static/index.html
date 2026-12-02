@@ -29,6 +29,15 @@
       </form>
       <label class="edit-only">Reader credit <input id="reader" type="text" placeholder="Your name or handle" autocomplete="name"></label>
       <label class="edit-only">License <input id="license" type="text" size="14"></label>
+      <details id="mic" class="edit-only mic">
+        <summary title="How your browser processes the microphone while you record. Saved in this browser.">Mic settings</summary>
+        <div class="mic-options">
+          <label title="Takes out steady background noise (fans, hiss)"><input type="checkbox" id="mic-noiseSuppression"> Noise suppression</label>
+          <label title="Removes sound from your speakers picked up by the mic; nothing plays while you record"><input type="checkbox" id="mic-echoCancellation"> Echo cancellation</label>
+          <label title="Lets the browser turn the mic level up and down while you speak; a quiet mic can make a take get louder as it goes"><input type="checkbox" id="mic-autoGainControl"> Auto gain</label>
+          <p class="muted">Each take is levelled when it's saved, so these change the sound, not how loud it plays. What the browser actually applied is shown in each take's Sound details.</p>
+        </div>
+      </details>
       <button id="lock" type="button" class="small edit-only needs-password">Lock editing</button>
     </div>
     <p id="msg" role="status" aria-live="polite"></p>
