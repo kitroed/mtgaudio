@@ -497,6 +497,24 @@ Any feed reader can follow it. To post new recordings in a Discord channel,
 point a feed bot such as MonitoRSS at it; each post's link gets the card's
 preview.
 
+## Download
+
+`/download.zip`, linked at the bottom of the page, is every reading in one zip
+(about 17 MB): each take's MP3 and its `.json`, each slot's `chosen.json`, in
+the same folders as `data/`, plus:
+
+- `README.txt`: what's inside, the folder layout, licensing and the Fan
+  Content notice.
+- `CREDITS.csv`: one row per take, with the card, the piece, the reader, the
+  license, when it was recorded, the exact text, its file and its card page.
+
+Original uploads, notes (which need the password) and the cache are left out.
+The zip is built the first time it's asked for after a take is added,
+deleted, reprocessed or chosen, kept in `data/cache/export/`, and served with
+Range requests so a broken download can resume. Card names come from
+Scryfall; if it can't be reached, the zip is built without them and built
+again once it can.
+
 ## API
 
 `<scope>` is `printing` (with a Scryfall ID), `oracle` (with an `oracle_id`) or
@@ -509,6 +527,7 @@ Oracle card; and `<kind>-<hash>` for a phrase.
 | GET | `/api/<scope>/<id>` | `{scope, id, notes, readings: {"0-rules": slot, …}}` (printing and oracle only). A slot is the take that plays by default (`take, audio, text, reader, license, recorded_at`) plus `chosen` (a take ID or null) and `takes` (every take, newest first) |
 | POST | `/api/lookup` | body `{"ids": [...], "oracle_ids": [...], "phrases": {"en": [keys]}}` → `{"printings": {id: status}, "oracle": {oracle_id: status}, "phrases": {"en": {key: reading}}}` (only recorded phrases) |
 | GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
+| GET | `/download.zip` | every reading as MP3, with its details, `CREDITS.csv` and a README |
 | GET | `/feed.xml` | RSS feed of recent recordings, one item per reader per card; `?reader=Name` for one reader's |
 | GET | `/api/activity` | the same sessions as JSON, newest first: `[{id, card, where, image, printing, reader, what, takes, start, end}]`; `?reader=Name` for one reader's |
 | GET | `/api/flavor/random` | a random flavor take: the take's details, `audio` (its URL) and `card` (`{id, name, where, artist, image, scryfall_uri}`, or null). `?reader=Name` for one reader's; `?not=<take>,…` (just played, newest first) to skip those while others are left |

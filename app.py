@@ -48,9 +48,11 @@ Resolving what to play for face i of a printing (face_refs):
     card + flavor ("<i>-all") = the whole card, a longer pause, then the flavor text
 """
 
+import csv
 import hashlib
 import hmac
 import html
+import io
 import json
 import os
 import random
@@ -65,6 +67,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -1823,6 +1826,149 @@ def feed():
 def activity():
     """The feed's recent sessions as JSON, newest first: [session_view, …]. ?reader=Name for one reader's."""
     return [session_view(s) for s in recent_sessions(reader_param())], {"Cache-Control": "no-cache"}
+
+
+# --- download ----------------------------------------------------------------
+
+EXPORT = DATA / "cache" / "export"
+EXPORT_VERSION = 1           # bump when what goes in the zip changes
+EXPORT_NAME = "mtg-card-readings"
+FAN_CONTENT_NOTICE = (f"{SITE} is unofficial Fan Content permitted under the Fan Content Policy. "
+                      "Not approved/endorsed by Wizards. Portions of the materials used are property "
+                      "of Wizards of the Coast. ©Wizards of the Coast LLC.")
+EXPORT_README = """{site}
+{rule}
+
+Spoken readings of Magic: The Gathering card text, from {base}/
+Downloaded {date}: {takes} takes by {readers} readers.
+
+What's here
+-----------
+CREDITS.csv lists every take: the card, what was read, who read it, the
+license, when it was recorded, the exact text, and its file.
+
+The folders follow the site's own layout. Each slot folder holds one thing to
+read, and one or more takes of it, by the same or different readers:
+
+    oracle/a/b/<oracle_id>/<key>/      shared by every printing of a card
+        0-name, 0-rules                name and rules text (1-name, 1-rules: second face)
+        flavor-<hash>                  a flavor text, shared by every printing with it
+    printings/c/d/<scryfall_id>/<key>/ one printing's own wording or flavor text
+    phrases/<lang>/<kind>/<xx>/<key>/  mana cost, type line, power/toughness, loyalty
+                                       or defense, shared by every card with that text
+
+    <take>.mp3     the recording (take = UTC time recorded + a random suffix)
+    <take>.json    what was read ("text"), who read it ("reader"), "license",
+                   "recorded_at", and how the audio was processed ("processing")
+    chosen.json    if present, {{"take": ...}}: the take the site plays for that
+                   slot; otherwise it plays the newest. Takes marked "blank" in
+                   "processing" had no voice found in them.
+
+IDs are Scryfall's: https://scryfall.com/docs/api
+
+Licensing
+---------
+Each recording is licensed by its reader under the license in its .json and
+CREDITS.csv ({default} unless it says otherwise). That license covers the
+reader's performance, the audio, not the words read. Credit the readers when
+you use their recordings.
+
+{notice}
+
+Card data from Scryfall (https://scryfall.com), which isn't affiliated with
+this project.
+"""
+
+
+def export_files() -> list[Path]:
+    """What the download holds: each take's MP3 and its .json, and each slot's
+    chosen.json. Not the original uploads, and not notes, which are private."""
+    files = []
+    for scope in SCOPE_DIRS:
+        for folder in slot_folders(scope):
+            for mp3 in sorted(folder.glob("*.mp3")):
+                if TAKE_RE.fullmatch(mp3.stem):
+                    files += [mp3] + [j for j in [folder / f"{mp3.stem}.json"] if j.is_file()]
+            if (folder / CHOSEN).is_file():
+                files.append(folder / CHOSEN)
+    return files
+
+
+def export_scope(slot: Path) -> str:
+    """The scope a slot folder is in: data/<scope's folder>/…"""
+    top = slot.relative_to(DATA).parts[0]
+    return next(scope for scope, d in SCOPE_DIRS.items() if d == top)
+
+
+def export_credits(files: list[Path], base: str) -> tuple[str, int, int]:
+    """CREDITS.csv for these files: one row per take. Returns (csv, takes, readers)."""
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["card", "piece", "reader", "license", "recorded_at", "text", "file", "page"])
+    readers = set()
+    rows = 0
+    for mp3 in (f for f in files if f.suffix == ".mp3"):
+        folder = mp3.parent
+        scope = export_scope(folder)
+        meta = read_meta(folder / f"{mp3.stem}.json")
+        card = page_url = ""
+        if scope != "phrase":
+            info = CARD_INFO.get(folder.parent.name)
+            if info:
+                card, page_url = info["summary"]["name"], f"{base}/card/{info['id']}"
+        reader = " ".join((meta.get("reader") or "").split())
+        readers.add(reader_key(reader))
+        w.writerow([card, slot_label(*slot_of(folder.name)), reader, meta.get("license") or DEFAULT_LICENSE,
+                    meta.get("recorded_at") or "", meta.get("text") or "",
+                    f"{EXPORT_NAME}/{mp3.relative_to(DATA)}", page_url])
+        rows += 1
+    return out.getvalue(), rows, len(readers - {""})
+
+
+@app.get("/download.zip")
+def download():
+    """Every reading as MP3, with its details, CREDITS.csv and a README, in one zip.
+
+    Built the first time it's asked for after the readings change, then served
+    from cache/export (with Range, so a broken download can resume). Original
+    uploads and notes aren't included.
+    """
+    files = export_files()
+    if not files:
+        abort(404, description="nothing recorded yet")
+    cards = {"printing": set(), "oracle": set()}
+    for p in files:
+        if (scope := export_scope(p.parent)) in cards:
+            cards[scope].add(p.parent.parent.name)
+    lookup_cards(cards["printing"], cards["oracle"])
+    named = all(c in CARD_INFO for c in cards["printing"] | cards["oracle"])  # if Scryfall was down, build again once it's back
+    stats = [(str(p.relative_to(DATA)), p.stat().st_mtime_ns, p.stat().st_size) for p in files]
+    base = request.host_url.rstrip("/")
+    digest = hashlib.sha256(json.dumps([EXPORT_VERSION, base, named, stats]).encode()).hexdigest()[:24]
+    out = EXPORT / f"{digest}.zip"
+    latest = datetime.fromtimestamp(max(m for _, m, _ in stats) / 1e9, timezone.utc)
+    if not out.is_file():
+        EXPORT.mkdir(parents=True, exist_ok=True)
+        credits, takes, readers = export_credits(files, base)
+        readme = EXPORT_README.format(site=SITE, rule="=" * len(SITE), base=base, date=latest.strftime("%Y-%m-%d"),
+                                      takes=takes, readers=readers, default=DEFAULT_LICENSE, notice=FAN_CONTENT_NOTICE)
+        fd, tmp = tempfile.mkstemp(dir=EXPORT, prefix=".tmp-", suffix=".zip")
+        try:
+            with os.fdopen(fd, "wb") as f, zipfile.ZipFile(f, "w") as z:
+                z.writestr(f"{EXPORT_NAME}/README.txt", readme, compress_type=zipfile.ZIP_DEFLATED)
+                z.writestr(f"{EXPORT_NAME}/CREDITS.csv", credits, compress_type=zipfile.ZIP_DEFLATED)
+                for p in files:  # MP3s are compressed already
+                    z.write(p, f"{EXPORT_NAME}/{p.relative_to(DATA)}",
+                            compress_type=zipfile.ZIP_STORED if p.suffix == ".mp3" else zipfile.ZIP_DEFLATED)
+            os.replace(tmp, out)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+        for old in EXPORT.glob("*.zip"):
+            if old != out:
+                old.unlink(missing_ok=True)
+    return send_from_directory(EXPORT, out.name, mimetype="application/zip", conditional=True, max_age=0,
+                               as_attachment=True, download_name=f"{EXPORT_NAME}-{latest:%Y-%m-%d}.zip")
 
 
 # --- random flavor text -------------------------------------------------------
