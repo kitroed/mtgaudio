@@ -348,6 +348,8 @@ def source_files(folder: Path, key: str) -> list[Path]:
 # Every take is levelled and trimmed as it's saved, so pieces by different readers
 # and microphones sound alike, alone or joined. Bump PROCESS_VERSION when this
 # changes; `flask normalize` reprocesses older takes from their originals.
+# A reader who levels their own recordings can switch levelling off, and trimming,
+# per take (PROCESS_OPTIONS): the take is then only made mono and encoded as MP3.
 #
 # The chain: mono, trim the silence, level to PRE_LUFS, a light compressor that takes
 # a few dB off the loudest syllables, then make-up gain to TARGET_LUFS and a limiter
@@ -355,6 +357,7 @@ def source_files(folder: Path, key: str) -> list[Path]:
 # if the encoder pushed a peak over the ceiling, the limiter) corrected and the take
 # re-encoded until it lands on the target.
 PROCESS_VERSION = 7
+PROCESS_OPTIONS = ("level", "trim")  # steps a take can switch off; both on unless it does
 TARGET_LUFS = -15.0       # finished loudness
 CEILING_DBTP = -0.1       # finished peak: the limiter is there to stop clipping, not to add loudness
 PRE_LUFS = -18.0          # level going into the compressor, so its threshold means the same for every take
@@ -479,8 +482,14 @@ def limiter(ceiling_db: float) -> str:
     return f"aresample=192000,alimiter=limit={10 ** (ceiling_db / 20):.4f}:level=0,aresample=48000"
 
 
-def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
+def process_audio(data: bytes, ext: str, workdir: Path, options: dict | None = None) -> tuple[bytes, dict]:
     """Level, trim, compress and encode a take as MP3 (see PROCESS_VERSION).
+
+    options ({"level": bool, "trim": bool}, both True if left out) switches steps
+    off. Without levelling the take is encoded once as recorded, made mono but
+    otherwise unchanged: no high-pass, gain, compressor or limiter ("stop":
+    "unlevelled"). Without trimming, "trim" is None. It's still measured, and
+    checked for a voice, either way.
 
     Returns (mp3, info): level_and_trim()'s info plus "compressed_loudness" (after
     the compressor, before make-up gain), "makeup_db", "ceiling_db" (the limiter's),
@@ -490,10 +499,16 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
     MAX_MAKEUP_DB), "silent", or "passes" (ran out)) and "settings" (process_settings()).
     Raises CalledProcessError/TimeoutExpired on bad input.
     """
+    options = {k: bool((options or {}).get(k, True)) for k in PROCESS_OPTIONS}
     with tempfile.TemporaryDirectory(dir=workdir, prefix=".tmp-") as tmp:
         src, out = Path(tmp) / f"in{ext}", Path(tmp) / "out.mp3"
         src.write_bytes(data)
         info = level_and_trim(src)
+        info["options"] = options
+        if not options["trim"]:
+            info["trim"] = None
+        if not options["level"]:
+            info["gain_db"] = 0.0
         trim = ""
         if info["trim"]:
             start, end = info["trim"]
@@ -503,6 +518,18 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
                 trim += f"afade=t=in:d={FADE_IN},"
             if info["duration"] and end < info["duration"] - 0.01:
                 trim += f"afade=t=out:st={end - start - FADE_OUT:.3f}:d={FADE_OUT},"
+        if not options["level"]:
+            subprocess.run(
+                [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
+                 "-af", f"{MONO},{trim}anull", *MP3_ARGS, str(out)],
+                check=True, capture_output=True, timeout=FFMPEG_TIMEOUT,
+            )
+            loudness, peak, *_ = measure_loudness(out)
+            info.update(compressed_loudness=None, makeup_db=0.0, ceiling_db=None,
+                        output={"loudness": loudness, "true_peak": peak},
+                        passes=[{"makeup_db": 0.0, "ceiling_db": None, "loudness": loudness, "true_peak": peak}],
+                        stop="unlevelled", settings=process_settings())
+            return out.read_bytes(), info
         chain = f"{MONO},{HIGHPASS},{trim}volume={info['gain_db']}dB"
         sound = info["loudness"] is not None
         makeup, ceiling, compressed = 0.0, CEILING_DBTP, None
@@ -555,15 +582,15 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
         return out.read_bytes(), info
 
 
-def store_audio(folder: Path, key: str, data: bytes, ext: str) -> dict | None:
+def store_audio(folder: Path, key: str, data: bytes, ext: str, options: dict | None = None) -> dict | None:
     """Save a take: levelled and trimmed MP3 when ffmpeg is available, keeping the
     upload as <key>.source.<ext>, and drop older formats. Returns the processing
-    info (see level_and_trim), or None without ffmpeg (stored as uploaded).
+    info (see process_audio, which options goes to), or None without ffmpeg (stored as uploaded).
     """
     folder.mkdir(parents=True, exist_ok=True)
     source = info = None
     if FFMPEG:
-        mp3, info = process_audio(data, ext, folder)  # first, so bad input fails before anything changes
+        mp3, info = process_audio(data, ext, folder, options)  # first, so bad input fails before anything changes
         source = folder / f"{key}.source{ext}"
         atomic_write(source, data)
         data, ext = mp3, ".mp3"
@@ -897,9 +924,33 @@ def get_take_original(scope, sid, key, take):
                                download_name=f"{reader} - {key} - {found.id} (original){original.suffix}")
 
 
+@app.put(f"/api/{SCOPE}/<sid>/audio/<key>/<take>/process")
+def reprocess_take(scope, sid, key, take):
+    """JSON body {"level": bool, "trim": bool}: process the take again from its
+    original with those steps on or off (see process_audio). Returns its /info."""
+    found = find_take(scope, sid, key, take)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not all(isinstance(body.get(k), bool) for k in PROCESS_OPTIONS):
+        abort(400, description='expected {"level": true|false, "trim": true|false}')
+    if not FFMPEG:
+        abort(503, description="audio processing isn't available on this server")
+    original = original_of(found)
+    if not original:
+        abort(404, description="no original was kept for this take")
+    try:
+        info = store_audio(found.path.parent, found.id, original.read_bytes(), original.suffix,
+                           {k: body[k] for k in PROCESS_OPTIONS})
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        abort(500, description="couldn't process this take's original")
+    meta = {**found.meta, "processing": info}
+    atomic_write(found.path.parent / f"{found.id}.json", json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
+    return get_take_info(scope, sid, key, take)
+
+
 @app.put(f"/api/{SCOPE}/<sid>/audio/<key>")
 def put_audio(scope, sid, key):
-    """Multipart form: audio (file), text (what was read), reader, license.
+    """Multipart form: audio (file), text (what was read), reader, license, and
+    level and trim: "0" to switch that step off (see process_audio).
 
     Adds a take to the slot; earlier takes are kept. It plays once it's the
     newest, unless another take is chosen. Hashed keys (shared flavor and
@@ -936,7 +987,8 @@ def put_audio(scope, sid, key):
 
     folder, take = slot_dir(scope, sid, key), new_take_id(now)
     try:
-        if processing := store_audio(folder, take, data, ext):
+        options = {k: request.form.get(k, "1").strip().lower() not in ("0", "false", "off") for k in PROCESS_OPTIONS}
+        if processing := store_audio(folder, take, data, ext, options):
             meta["processing"] = processing
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         stderr = getattr(e, "stderr", b"") or b""
@@ -1379,13 +1431,16 @@ def normalize_takes(dry_run, force):
                 sources = source_files(folder, take.id)
                 original = sources[0] if sources else take.path
                 where = take.path.relative_to(DATA)
+                options = (take.meta.get("processing") or {}).get("options") or {}  # as the reader chose
                 try:
                     if dry_run:
                         info = level_and_trim(original)
+                        if options.get("trim") is False:
+                            info["trim"] = None
                     else:
                         meta_path = folder / f"{take.id}.json"
                         stamps = {p: p.stat() for p in (take.path, meta_path) if p.is_file()}
-                        info = store_audio(folder, take.id, original.read_bytes(), original.suffix)
+                        info = store_audio(folder, take.id, original.read_bytes(), original.suffix, options)
                         meta = {**take.meta, "processing": info}
                         atomic_write(meta_path, json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
                         for old, st in stamps.items():
@@ -1401,14 +1456,14 @@ def normalize_takes(dry_run, force):
                        if info["trim"] and info["duration"] else "no trim")
                 warn = ("  << no voice found: delete it?" if info["blank"] else
                         "  << very quiet: listen to this one" if info["loudness"] < -40 else "")
-                gain = f"gain {info['gain_db']:+5.1f} dB"
+                gain = "not levelled" if options.get("level") is False else f"gain {info['gain_db']:+5.1f} dB"
                 result = ""
                 if out := info.get("output"):  # not on a dry run
-                    gain += f" + {info['makeup_db']:.1f}"
+                    gain += "" if info["stop"] == "unlevelled" else f" + {info['makeup_db']:.1f}"
                     result = f" -> {out['loudness']:.1f} LUFS" if out["loudness"] is not None else " -> silent"
                     if out["true_peak"] is not None:
                         result += f", peak {out['true_peak']:+.1f} dBTP"
-                    if info["stop"] not in ("target", "silent"):
+                    if info["stop"] not in ("target", "silent", "unlevelled"):
                         result += f" ({info['stop']}, {len(info['passes'])} passes)"
                 print(f"{'would process' if dry_run else 'processed   '} {where}: {loud}, {gain}, {cut}{result}{warn}")
     if done and not dry_run:

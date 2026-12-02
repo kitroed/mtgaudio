@@ -186,7 +186,7 @@ saved, so pieces sound alike alone and joined into a whole card. The page
 records with the browser's noise suppression and echo cancellation but
 without its automatic gain control, which turns a quiet microphone up while
 the reader speaks, so a take (and any hum in it) gets louder as it goes.
-With the password, **Mic settings** next to the reader credit turns each of
+With the password, **Recording settings** next to the reader credit turns each of
 the three on or off for this browser. What the browser actually applied is
 saved with the take (`"capture"`: the browser, what was asked for and what
 was applied, with channels and sample rate) and shown in its Sound details.
@@ -222,6 +222,17 @@ was applied, with channels and sample rate) and shown in its Sound details.
   feed. Right after recording one, the page offers to delete it; otherwise it
   shows "No voice?" in the takes list.
 
+Readers who master their own recordings can switch **Level the loudness** and
+**Trim the silence** off under Recording settings (both on by default; saved
+in this browser, and used for uploaded files too). Without levelling, the
+take is only made mono and encoded as MP3: no high-pass, gain, compressor or
+limiter, so it plays as loud as it was recorded. Without trimming, nothing is
+cut. It's still measured and checked for a voice. The upload's form fields
+are `level` and `trim`, `0` to switch one off. The choice is saved with the
+take (`"options"` under `"processing"`), and `flask normalize` keeps it when
+it reprocesses the take. With the password, the same two switches in a
+take's **Sound details** redo that take from its original, keeping the take.
+
 What was done is saved with the take, under `"processing"` (and served at
 `/api/<scope>/<id>/audio/<key>/<take>/info`): its measured loudness, the
 levelling gain, its loudness after the compressor, the make-up gain, the
@@ -230,7 +241,8 @@ and quiet parts are, whether it's blank, and the finished file's loudness and tr
 (`"output"`). `"passes"` lists each encode's make-up gain, ceiling and result;
 `"stop"` says why they ended: `target`, `squash` (more gain would only have
 gone into the limiter, so it backed off), `cap` (make-up gain at its +12 dB
-limit), `silent`, or `passes` (ran out of tries). `"settings"` records the
+limit), `silent`, `passes` (ran out of tries), or `unlevelled` (levelling
+was switched off: one encode, as recorded). `"settings"` records the
 settings used, including the ffmpeg version. The original upload is always
 kept, so processing can be redone with different settings.
 
@@ -508,7 +520,8 @@ Oracle card; and `<kind>-<hash>` for a phrase.
 | GET | `/api/printing/<id>/printed?set=<code>` | an English printing's printed wording from MTGJSON: `{"faces": [{"text", "type"}, …]}` |
 | GET | `/api/printing/<id>/play/<face>-<slot>` | 302 to the audio this printing plays: `text` (whole card), `all` (whole card, then flavor text), a piece, or `flavor`. `?reader=Name` prefers that reader's takes |
 | GET | `/api/joined/<id>` | a whole card joined from its pieces (immutable) |
-| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`, and optionally `capture` (JSON: how the browser recorded it) and `printing` (the Scryfall ID it was read from, kept for shared readings); adds a take and returns the status plus `take`, the new take's ID. For hashed keys, `text` must hash to the key |
+| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`, and optionally `capture` (JSON: how the browser recorded it) `printing` (the Scryfall ID it was read from, kept for shared readings), and `level` and `trim` (`0` to switch that step off); adds a take and returns the status plus `take`, the new take's ID. For hashed keys, `text` must hash to the key |
+| PUT | `/api/<scope>/<id>/audio/<key>/<take>/process` | JSON `{"level": bool, "trim": bool}`: processes the take again from its original with those steps on or off; returns its info, as `/info` does |
 | PUT | `/api/<scope>/<id>/choose/<key>` | JSON `{"take": ID, "by": name}` makes that take the one that plays; `{"take": null}` lets the newest play |
 | DELETE | `/api/<scope>/<id>/audio/<key>/<take>` | removes one take (and the choice, if it was the chosen one) |
 | GET / PUT | `/api/<scope>/<id>/notes` | raw Markdown; PUT with a blank body deletes the notes (printing and oracle only) |

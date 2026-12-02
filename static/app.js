@@ -30,7 +30,7 @@ const takeInfo = new Map();      // take URL -> its details from /info (a promis
 let voice = localStorage.getItem("voice") ?? "";  // the listener's preferred reader, or ""
 let withFlavor = localStorage.getItem("withFlavor") === "1";  // Whole card player adds the flavor text
 
-// The browser's processing of the microphone while recording, set under "Mic settings"
+// The browser's processing of the microphone while recording, set under "Recording settings"
 // and remembered in this browser. Auto gain is off by default: with a quiet mic it turns
 // the level up while the reader speaks, so a take gets louder (and its hum with it) as it
 // goes; each take is levelled as a whole when it's saved instead.
@@ -40,6 +40,15 @@ function micSettings() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem("mic") || "{}"); } catch { /* ignore a bad value */ }
   return Object.fromEntries(Object.entries(MIC_OPTIONS).map(([k, d]) => [k, typeof saved[k] === "boolean" ? saved[k] : d]));
+}
+
+// What the server does to a take as it's saved (process_audio), set under "Recording settings"
+// and remembered in this browser. Readers who level or edit their own recordings switch these off.
+const PROCESS_OPTIONS = { level: true, trim: true };
+function processSettings() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("process") || "{}"); } catch { /* ignore a bad value */ }
+  return Object.fromEntries(Object.entries(PROCESS_OPTIONS).map(([k, d]) => [k, typeof saved[k] === "boolean" ? saved[k] : d]));
 }
 
 // The browser and its major version, e.g. "Firefox 133", saved with a recording.
@@ -873,6 +882,7 @@ const STOP_TEXT = {
   cap: "stopped at the +12 dB make-up limit",
   silent: "silent: nothing to level",
   passes: "ran out of tries",
+  unlevelled: "as recorded",
 };
 
 // How a take's audio was processed, loaded from /info the first time it's opened.
@@ -926,23 +936,28 @@ function takeInfoRows(info, url) {
   const rows = [];
   const row = (name, ...value) => rows.push(el("dt", {}, name), el("dd", {}, ...value));
   const target = p.settings?.target_lufs ?? -15;
+  const levelled = p.options?.level !== false, trimmed = p.options?.trim !== false;  // older takes: both
   row("Loudness", p.loudness == null ? "silent"
-    : `${db(p.loudness)} LUFS as recorded → ${out.loudness == null ? "silent" : `${db(out.loudness)} LUFS`} (target ${db(target)})`);
-  if (out.true_peak != null) {
+    : levelled ? `${db(p.loudness)} LUFS as recorded → ${out.loudness == null ? "silent" : `${db(out.loudness)} LUFS`} (target ${db(target)})`
+    : `${db(out.loudness ?? p.loudness)} LUFS, as recorded`);
+  if (!levelled) {
+    row("Processing", "levelling switched off: no gain, compressor or limiter");
+    if (out.true_peak != null) row("Peak", `${db(out.true_peak)} dBTP`);
+  } else if (out.true_peak != null) {
     row("Peak", `${db(out.true_peak)} dBTP` + (p.ceiling_db < (p.settings?.ceiling_dbtp ?? -0.1) - 0.01
       ? ` (limiter lowered to ${db(p.ceiling_db)} to stop the MP3 going over)` : ` (limit ${db(p.settings?.ceiling_dbtp ?? -0.1)})`));
   }
-  if (p.loudness != null) {
-    const levelled = p.loudness + p.gain_db;
+  if (levelled && p.loudness != null) {
+    const pre = p.loudness + p.gain_db;
     // How much the compressor lowered the loudness (measured before and after it; noise near zero)
-    const comp = p.compressed_loudness != null && p.compressed_loudness - levelled <= -0.1 ? p.compressed_loudness - levelled : null;
+    const comp = p.compressed_loudness != null && p.compressed_loudness - pre <= -0.1 ? p.compressed_loudness - pre : null;
     row("Processing", [
       `${db(p.gain_db)} dB to level`,
       comp != null ? `compressor ${db(comp)} dB` : null,
       p.makeup_db ? `${db(p.makeup_db)} dB make-up` : null,
     ].filter(Boolean).join(", "));
   }
-  row("Trimmed", p.trim && p.duration
+  row("Trimmed", !trimmed ? "trimming switched off" : p.trim && p.duration
     ? `${p.trim[0].toFixed(2)} s from the start, ${(p.duration - p.trim[1]).toFixed(2)} s from the end (of ${p.duration.toFixed(1)} s)`
     : "nothing");
   if (info.capture) row("Recorded with", captureText(info.capture));
@@ -951,15 +966,40 @@ function takeInfoRows(info, url) {
       (p.quiet_parts != null ? `, ${(p.loud_parts - p.quiet_parts).toFixed(0)} dB above the quiet parts` : "") +
       (p.blank ? " — no voice found" : ""));
   }
-  if (p.passes) {
+  if (p.passes && levelled) {
     row("Encodes", `${p.passes.length} (${STOP_TEXT[p.stop] ?? p.stop})`);
   }
   if (p.settings) {
     const kbps = (p.settings.mp3.match(/-b:a (\d+)k/) || [])[1];
     row("Made with", [p.settings.ffmpeg && `ffmpeg ${p.settings.ffmpeg}`, kbps && `MP3 ${kbps} kbps mono`, `processing version ${p.version}`].filter(Boolean).join(", "));
   }
-  if (original) row("Original", original, el("span", { class: "muted" }, " as recorded, before trimming and levelling"));
-  return [el("dl", {}, ...rows)];
+  const before = [trimmed && "trimming", levelled && "levelling"].filter(Boolean).join(" and ");
+  if (original) row("Original", original, el("span", { class: "muted" }, before ? ` as recorded, before ${before}` : " as recorded"));
+  // With the password: switch levelling or trimming for this take, redone from its original.
+  const redo = o ? el("div", { class: "row edit-only redo" }, ...Object.entries({ level: "Level the loudness", trim: "Trim the silence" }).map(([k, label]) =>
+    el("label", {}, el("input", {
+      type: "checkbox", checked: k === "level" ? levelled : trimmed,
+      onchange: guard(async (e) => {
+        const options = { level: levelled, trim: trimmed, [k]: e.target.checked };
+        const boxes = e.target.closest(".redo").querySelectorAll("input");
+        boxes.forEach((b) => (b.disabled = true));
+        say("Processing the take again…");
+        let updated;
+        try {
+          updated = await api(`${url}/process`, {
+            method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(options),
+          });
+        } catch (err) {
+          e.target.checked = !e.target.checked;
+          boxes.forEach((b) => (b.disabled = false));
+          throw err;
+        }
+        takeInfo.set(url, updated);
+        say(`Take ${options.level ? "levelled" : "left unlevelled"} and ${options.trim ? "trimmed" : "untrimmed"}.`);
+        await refreshStatus();
+      }),
+    }), ` ${label}`))) : null;
+  return [el("dl", {}, ...rows), redo];
 }
 
 // Every take of a slot: who read it, when, and which one plays. With the
@@ -1020,6 +1060,7 @@ async function uploadReading(slot, blob, filename, text, capture = null) {
   form.append("license", $("license").value.trim());
   if (capture) form.append("capture", JSON.stringify(capture));
   if (current) form.append("printing", current.id);  // which printing a shared reading was read from
+  for (const [k, on] of Object.entries(processSettings())) form.append(k, on ? "1" : "0");
   say("Saving take…");
   const saved = await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}`, { method: "PUT", body: form });
   drafts.delete(slot.slotId);
@@ -1568,6 +1609,14 @@ for (const [k, on] of Object.entries(micSettings())) {
   box.checked = on;
   box.addEventListener("change", () => {
     localStorage.setItem("mic", JSON.stringify({ ...micSettings(), [k]: box.checked }));
+  });
+}
+
+for (const [k, on] of Object.entries(processSettings())) {
+  const box = $(`process-${k}`);
+  box.checked = on;
+  box.addEventListener("change", () => {
+    localStorage.setItem("process", JSON.stringify({ ...processSettings(), [k]: box.checked }));
   });
 }
 

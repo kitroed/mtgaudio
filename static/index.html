@@ -31,12 +31,16 @@
       <label class="edit-only">Reader credit <input id="reader" type="text" placeholder="Your name or handle" autocomplete="name"></label>
       <label class="edit-only">License <input id="license" type="text" size="14"></label>
       <details id="mic" class="edit-only mic">
-        <summary title="How your browser processes the microphone while you record. Saved in this browser.">Mic settings</summary>
+        <summary title="How your browser processes the microphone while you record, and what's done to a take when it's saved. Saved in this browser.">Recording settings</summary>
         <div class="mic-options">
           <label title="Takes out steady background noise (fans, hiss)"><input type="checkbox" id="mic-noiseSuppression"> Noise suppression</label>
           <label title="Removes sound from your speakers picked up by the mic; nothing plays while you record"><input type="checkbox" id="mic-echoCancellation"> Echo cancellation</label>
           <label title="Lets the browser turn the mic level up and down while you speak; a quiet mic can make a take get louder as it goes"><input type="checkbox" id="mic-autoGainControl"> Auto gain</label>
-          <p class="muted">Each take is levelled when it's saved, so these change the sound, not how loud it plays. What the browser actually applied is shown in each take's Sound details.</p>
+          <p class="muted">These change the sound; levelling (below) decides how loud it plays. What the browser actually applied is shown in each take's Sound details.</p>
+          <h4>When a take is saved</h4>
+          <label title="Brings every take to the same loudness (−15 LUFS), with a light compressor and a limiter that stops clipping. Switch off if you level your recordings yourself."><input type="checkbox" id="process-level"> Level the loudness</label>
+          <label title="Cuts the silence before and after you speak, leaving a short pause. Switch off if you edit your recordings yourself."><input type="checkbox" id="process-trim"> Trim the silence</label>
+          <p class="muted">These apply to recordings and uploaded files. Every take is saved as an MP3 either way, and its original is kept.</p>
         </div>
       </details>
       <button id="lock" type="button" class="small edit-only needs-password">Lock editing</button>

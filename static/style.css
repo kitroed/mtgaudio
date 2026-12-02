@@ -214,6 +214,7 @@ details.take-info dl { display: grid; grid-template-columns: max-content 1fr; ga
 details.take-info dt { color: var(--muted); }
 details.take-info dd { margin: 0; font-variant-numeric: tabular-nums; }
 details.take-info p { margin: 4px 0 0; font-size: 12px; }
+details.take-info .redo label { display: flex; gap: 4px; align-items: center; font-size: 12px; }
 .slot li.take audio { margin-top: 4px; height: 32px; }
 li.take .row { margin-top: 4px; }
 
@@ -266,3 +267,4 @@ details.mic summary { cursor: pointer; color: var(--muted); }
   display: flex; flex-direction: column; gap: 6px; }
 .mic-options label { display: flex; gap: 6px; align-items: center; }
 .mic-options p { margin: 2px 0 0; font-size: 12px; }
+.mic-options h4 { font-size: 13px; margin: 8px 0 0; }
