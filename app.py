@@ -53,6 +53,7 @@ import hmac
 import html
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -718,6 +719,12 @@ def card_preview(sid: str) -> dict | None:
     return {"title": summary["name"], "description": " · ".join(filter(None, parts)), "image": summary["image"]}
 
 
+@app.get("/flavor")
+def flavor_page():
+    """The page, opened on the flavor shuffle."""
+    return page("Random flavor text", "Flavor text from Magic cards, read aloud. A random one each time.")
+
+
 @app.get("/card/<sid>")
 def card_page(sid):
     """The page, opened on one printing, with a link preview for it."""
@@ -920,6 +927,9 @@ def put_audio(scope, sid, key):
     }
     if capture := capture_settings(form_field("capture")):
         meta["capture"] = capture
+    # For a shared reading, the printing it was read from (see random_flavor).
+    if scope != "printing" and UUID_RE.fullmatch(printing := request.form.get("printing", "").lower()):
+        meta["printing"] = printing
 
     if (m := HASHED_KEY_RE.fullmatch(key)) and text_key(m[1], meta["text"]) != key:
         abort(400, description="the text doesn't match this reading's key")
@@ -1724,6 +1734,158 @@ def feed():
 def activity():
     """The feed's recent sessions as JSON, newest first: [session_view, …]. ?reader=Name for one reader's."""
     return [session_view(s) for s in recent_sessions(reader_param())], {"Cache-Control": "no-cache"}
+
+
+# --- random flavor text -------------------------------------------------------
+
+FLAVOR_RECENT = 20  # how many just-played takes ?not= can list
+
+
+def flavor_takes(reader: str = "") -> list[Item]:
+    """Every flavor take with a voice in it (only the reader's, given one in reader_key form)."""
+    out = []
+    for scope in CARD_SCOPES:
+        for folder in slot_folders(scope):
+            if slot_of(folder.name)[1] == "flavor" and (slot := load_slot(folder)):
+                ref = (scope, folder.parent.name, folder.name)
+                out += [(ref, t) for t in slot.takes if not t.blank and (not reader or t.reader == reader)]
+    return out
+
+
+def face_flavors(card: dict) -> list[str | None]:
+    """Each face's flavor text. Mirrors flavorScript() in static/app.js."""
+    return [face.get("flavor_text") or (card.get("flavor_text") if i == 0 else None)
+            for i, face in enumerate(card.get("card_faces") or [card])]
+
+
+@lru_cache(maxsize=1024)
+def cached_card(sid: str) -> dict:
+    """fetch_card(), kept until restart. Failures raise, so they aren't cached."""
+    return fetch_card(sid)
+
+
+@lru_cache(maxsize=1024)
+def flavor_printing(oid: str, key: str) -> str | None:
+    """The first printing of an Oracle card with this flavor text (key = flavor_key):
+    the earliest English one, else the earliest in any language; None if none has it.
+    Failures raise, so they aren't cached."""
+    for query in (f"oracleid:{oid}", f"oracleid:{oid} lang:any"):
+        url = f"{SCRYFALL_API}/cards/search?" + urllib.parse.urlencode(
+            {"q": query, "unique": "prints", "order": "released", "dir": "asc", "include_extras": "true"})
+        while url:
+            try:
+                data = fetch_json(url, timeout=15)
+            except urllib.error.HTTPError as e:
+                if e.code == 404:  # nothing matched
+                    break
+                raise
+            for card in data.get("data", []):
+                if any(text and flavor_key(text) == key for text in face_flavors(card)):
+                    return card["id"]
+            url = data.get("next_page") if data.get("has_more") else None
+            if url:
+                time.sleep(0.1)  # be polite to Scryfall
+    return None
+
+
+def flavor_card(ref: Ref, take: Take) -> tuple[dict, int] | None:
+    """The printing a flavor take was read from, and the face its flavor text is on.
+
+    A printing's own reading is its own; a shared one names the printing it was read
+    from (meta "printing", saved since December 2026 or set by flavor-printings),
+    else the first printing with that flavor text. None if Scryfall can't say.
+    """
+    scope, sid, key = ref
+    try:
+        if scope == "printing":
+            return cached_card(sid), slot_of(key)[0]
+        printing = take.meta.get("printing")
+        if not (isinstance(printing, str) and UUID_RE.fullmatch(printing)):
+            printing = flavor_printing(sid, key)
+        if not printing:
+            return None
+        card = cached_card(printing)
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        app.logger.warning("couldn't find the card for flavor take %s: %s", take.id, e)
+        return None
+    face = next((i for i, text in enumerate(face_flavors(card)) if text and flavor_key(text) == key), 0)
+    return card, face
+
+
+@app.get("/api/flavor/random")
+def random_flavor():
+    """A random flavor take and the card it's from, for the flavor shuffle (/flavor).
+
+    ?reader=Name picks only that reader's takes. ?not=<take>,<take>,… (just played,
+    newest first) are skipped while anything else is left, and the first of them
+    even then, so nothing plays twice in a row unless it's the only one.
+    """
+    takes = flavor_takes(reader_param())
+    if not takes:
+        abort(404, description="no flavor readings by that reader yet" if reader_param() else "no flavor readings yet")
+    recent = [t for t in request.args.get("not", "").split(",") if TAKE_RE.fullmatch(t)][:FLAVOR_RECENT]
+    ref, take = random.choice([x for x in takes if x[1].id not in recent]
+                              or [x for x in takes if x[1].id != recent[0]]
+                              or takes)
+    scope, sid, key = ref
+    out = {**take.info(), "audio": url_for("get_take", scope=scope, sid=sid, key=key, take=take.id), "card": None}
+    if found := flavor_card(ref, take):
+        card, i = found
+        faces = card.get("card_faces") or [card]
+        face = faces[min(i, len(faces) - 1)]
+        images = face.get("image_uris") or card.get("image_uris") or faces[0].get("image_uris") or {}
+        summary = card_summary(card)
+        out["card"] = {
+            "id": card["id"],
+            "name": face.get("printed_name") or face.get("name") or summary["name"],
+            "where": summary["where"],
+            "artist": face.get("artist") or card.get("artist"),
+            "image": images.get("large") or images.get("normal"),
+            "scryfall_uri": card.get("scryfall_uri"),
+        }
+    return out, {"Cache-Control": "no-store"}
+
+
+@app.cli.command("flavor-printings")
+@click.option("--dry-run", is_flag=True, help="Only say what would be set.")
+def flavor_printings(dry_run):
+    """Record which printing each shared flavor take was read from ("printing" in its
+    metadata), for takes saved before the page sent it: the first printing with that
+    flavor text (see flavor_printing). Keeps modification times. Safe to run again.
+
+    Run in the container: docker exec mtg_audio flask --app app flavor-printings --dry-run
+    """
+    done = missing = 0
+    for folder in slot_folders("oracle"):
+        if slot_of(folder.name)[1] != "flavor":
+            continue
+        oid, key = folder.parent.name, folder.name
+        for path in sorted(folder.glob("*.json")):
+            meta = read_meta(path) if TAKE_RE.fullmatch(path.stem) else {}
+            if not meta or meta.get("printing") or (meta.get("processing") or {}).get("blank"):
+                continue
+            try:
+                printing = flavor_printing(oid, key)
+                card = cached_card(printing) if printing else None
+            except (urllib.error.URLError, TimeoutError, ValueError) as e:
+                print(f"failed      {path.relative_to(DATA)}: {e}")
+                missing += 1
+                continue
+            if not card:
+                print(f"not found   {path.relative_to(DATA)}")
+                missing += 1
+                continue
+            print(f"{'would set' if dry_run else 'set      '}   {path.relative_to(DATA)} -> {card['name']}, "
+                  f"{card.get('set_name')} ({card.get('set', '').upper()}) #{card.get('collector_number')}, {card.get('released_at')}")
+            done += 1
+            if dry_run:
+                continue
+            meta["printing"] = printing
+            st = path.stat()
+            atomic_write(path, json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            time.sleep(0.1)
+    print(f"{done} {'to set' if dry_run else 'set'}, {missing} not found")
 
 
 # --- notes -------------------------------------------------------------------

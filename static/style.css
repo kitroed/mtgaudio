@@ -73,7 +73,7 @@ button, .btn {
 button:hover, .btn:hover { border-color: var(--accent); }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .btn:has(+ input:focus-visible) { outline: 3px solid var(--accent); outline-offset: 2px; }
-button[type=submit], #save { background: var(--accent); border-color: var(--accent); color: #fff; }
+button[type=submit], #save, button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button.danger { color: var(--danger); }
 button.small { padding: 0 6px; font-size: 13px; }
 button.recording { background: var(--danger); border-color: var(--danger); color: #fff; }
@@ -94,6 +94,38 @@ button.recording { background: var(--danger); border-color: var(--danger); color
   margin-top: 8px;
 }
 #card[hidden] { display: none; }
+
+/* The flavor shuffle: a big card, its flavor text, and the reading. */
+#flavor {
+  display: grid;
+  grid-template-columns: minmax(0, 340px) 1fr;
+  gap: 28px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 20px;
+  margin-top: 8px;
+}
+#flavor[hidden] { display: none; }
+#flavor-img-link { align-self: start; }
+#flavor-img { width: 100%; border-radius: 4.75% / 3.5%; display: block; }
+#flavor-img[hidden] { display: none; }
+.flavor-kicker { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; margin: 0 0 4px; }
+#flavor-where { margin: 2px 0 0; }
+#flavor-text {
+  font-family: Georgia, "Times New Roman", serif;
+  font-style: italic;
+  font-size: 20px;
+  line-height: 1.5;
+  white-space: pre-line;
+  margin: 20px 0 8px;
+  padding-left: 16px;
+  border-left: 3px solid var(--border);
+}
+#flavor-credit { margin: 0 0 12px; }
+#flavor-audio { width: 100%; }
+#flavor .row label { display: flex; gap: 6px; align-items: center; font-size: 14px; }
+.flavor-links { justify-content: space-between; margin-top: 16px; font-size: 14px; }
 #img-link { align-self: start; position: sticky; top: 16px; }
 #img { width: 100%; border-radius: 4.75% / 3.5%; display: block; }
 .detail { min-width: 0; }
@@ -211,6 +243,8 @@ main { padding-bottom: 48px; }
 
 @media (max-width: 680px) {
   #card { grid-template-columns: 1fr; }
+  #flavor { grid-template-columns: 1fr; }
+  #flavor-img-link { max-width: 300px; }
   #img-link { position: static; max-width: 240px; }
 }
 .library-filter { margin: 0 0 8px; font-size: 14px; color: var(--muted); }

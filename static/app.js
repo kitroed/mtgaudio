@@ -508,6 +508,7 @@ async function show(card) {
     }
     if (notesDirty() && !confirm("Discard unsaved notes?")) return;
   }
+  closeFlavor();
   current = remember(card);
   printingStatus = null;
   printCount = null;
@@ -1018,6 +1019,7 @@ async function uploadReading(slot, blob, filename, text, capture = null) {
   form.append("reader", $("reader").value.trim());
   form.append("license", $("license").value.trim());
   if (capture) form.append("capture", JSON.stringify(capture));
+  if (current) form.append("printing", current.id);  // which printing a shared reading was read from
   say("Saving take…");
   const saved = await api(`/api/${slot.scope}/${slot.id}/audio/${slot.key}`, { method: "PUT", body: form });
   drafts.delete(slot.slotId);
@@ -1421,6 +1423,13 @@ async function loadReaders() {
       selected: readerKey(r.reader) === readerKey(voice),
     }, `${r.reader} (${r.takes} take${r.takes === 1 ? "" : "s"})`)),
   );
+  // The flavor shuffle's Voice menu too.
+  const flavorSpeakers = readers.filter((r) => r.takes > 0).map((r) => r.reader);
+  if (flavorReader && !flavorSpeakers.some((n) => readerKey(n) === readerKey(flavorReader))) flavorSpeakers.push(flavorReader);
+  $("flavor-reader").replaceChildren(
+    el("option", { value: "" }, "Anyone"),
+    ...flavorSpeakers.map((n) => el("option", { value: n, selected: readerKey(n) === readerKey(flavorReader) }, n)),
+  );
   // The Library's Speaker filter lists the same people (keeping a remembered one).
   const speakers = readers.filter((r) => r.takes > 0).map((r) => r.reader);
   if (libraryReader && !speakers.some((n) => readerKey(n) === readerKey(libraryReader))) speakers.push(libraryReader);
@@ -1429,6 +1438,83 @@ async function loadReaders() {
     ...speakers.map((n) => el("option", { value: n, selected: readerKey(n) === readerKey(libraryReader) }, n)),
   );
 }
+
+// --- random flavor text ----------------------------------------------------------------------
+
+// The flavor shuffle (/flavor): a random flavor text reading with its card. "Keep
+// playing" moves on to another when one ends. Recently played takes are sent back
+// so the server picks something else (see random_flavor in app.py).
+let flavorRecent = [];  // take IDs, newest first
+let flavorReader = localStorage.getItem("flavorReader") ?? "";
+let flavorAuto = localStorage.getItem("flavorAuto") === "1";
+let flavorTimer = 0;
+const FLAVOR_PAUSE = 1500;  // ms between readings while keeping playing
+
+async function openFlavor() {
+  if (!closeCard()) return;
+  $("flavor").hidden = false;
+  history.replaceState(null, "", "/flavor");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  await nextFlavor();
+}
+
+function closeFlavor() {
+  clearTimeout(flavorTimer);
+  if ($("flavor").hidden) return;
+  $("flavor").hidden = true;
+  $("flavor-audio").pause();
+}
+
+async function nextFlavor() {
+  clearTimeout(flavorTimer);
+  const q = new URLSearchParams();
+  if (flavorReader) q.set("reader", flavorReader);
+  if (flavorRecent.length) q.set("not", flavorRecent.join(","));
+  const f = await api(`/api/flavor/random?${q}`);
+  if ($("flavor").hidden) return;  // closed while loading
+  flavorRecent = [f.take, ...flavorRecent.filter((t) => t !== f.take)].slice(0, 20);
+  const c = f.card;
+  $("flavor-img").hidden = !c?.image;
+  $("flavor-img").src = c?.image ?? "";
+  $("flavor-img").alt = c?.name ?? "";
+  $("flavor-img-link").href = c?.scryfall_uri ?? "";
+  $("flavor-name").textContent = c?.name ?? "A card Scryfall couldn't find";
+  $("flavor-where").textContent = [c?.where, c?.artist && `Illustrated by ${c.artist}`].filter(Boolean).join(" · ");
+  $("flavor-text").textContent = f.text ?? "";
+  $("flavor-credit").textContent = [f.reader ? `Read by ${f.reader}` : "Unnamed reader", f.license].filter(Boolean).join(" · ");
+  $("flavor-card").hidden = !c;
+  $("flavor-card").href = c ? `/card/${c.id}` : "/";
+  $("flavor-card").dataset.id = c?.id ?? "";
+  const audio = $("flavor-audio");
+  audio.src = f.audio;
+  // Browsers only play by themselves after a click on the page; otherwise, the player waits.
+  audio.play().then(() => say(""), () => say("Press play to listen."));
+}
+
+$("flavor-open").addEventListener("click", guard(openFlavor));
+$("flavor-next").addEventListener("click", guard(nextFlavor));
+$("flavor-close").addEventListener("click", goHome);
+$("flavor-auto").checked = flavorAuto;
+$("flavor-auto").addEventListener("change", (e) => {
+  flavorAuto = e.target.checked;
+  localStorage.setItem("flavorAuto", flavorAuto ? "1" : "0");
+});
+$("flavor-reader").addEventListener("change", (e) => {
+  flavorReader = e.target.value;
+  localStorage.setItem("flavorReader", flavorReader);
+  flavorRecent = [];
+  guard(nextFlavor)();
+});
+$("flavor-audio").addEventListener("ended", () => {
+  if (flavorAuto && !$("flavor").hidden) flavorTimer = setTimeout(guard(nextFlavor), FLAVOR_PAUSE);
+});
+// Opens the card in the page, like the Library does; a modified click opens a tab.
+$("flavor-card").addEventListener("click", (e) => {
+  const id = e.currentTarget.dataset.id;
+  if (!id || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  guard(async () => show(await resolve({ id })))();
+});
 
 // --- wiring ----------------------------------------------------------------------------------
 
@@ -1556,15 +1642,15 @@ $("activity-more").addEventListener("click", () => { activityShown += ACTIVITY_P
 // Keep the list current while the page is open, and its "5 minutes ago"s true.
 setInterval(() => { if (document.visibilityState === "visible") guard(loadActivity)(); }, 60_000);
 
-// The title goes back to the start: no card open, take lists collapsed, scrolled
-// to the top. In-page, so the library and settings don't reload; a modified click
-// (new tab, etc.) follows the link as usual.
-function goHome() {
+// Closes the open card, if there is one. False if that would lose a recording
+// or unsaved notes.
+function closeCard() {
+  if (!current) return true;
   if (recording) {
     say("Stop the current recording first.", true);
-    return;
+    return false;
   }
-  if (notesDirty() && !confirm("Discard unsaved notes?")) return;
+  if (notesDirty() && !confirm("Discard unsaved notes?")) return false;
   current = null;
   printingStatus = null;
   printCount = null;
@@ -1576,6 +1662,15 @@ function goHome() {
   $("faces").replaceChildren();
   $("prints-section").hidden = true;
   $("prints").replaceChildren();
+  return true;
+}
+
+// The title goes back to the start: no card open, take lists collapsed, scrolled
+// to the top. In-page, so the library and settings don't reload; a modified click
+// (new tab, etc.) follows the link as usual.
+function goHome() {
+  if (!closeCard()) return;
+  closeFlavor();
   history.replaceState(null, "", "/");
   say("");
   window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1603,3 +1698,4 @@ guard(loadReaders)();
 // /card/<id>, or an older #<id> link.
 const initial = (location.pathname.match(/^\/card\/([^/]+)$/)?.[1] ?? location.hash.slice(1)).match(UUID_EXACT);
 if (initial) guard(async () => show(await resolve({ id: initial[0].toLowerCase() })))();
+else if (location.pathname === "/flavor") guard(openFlavor)();

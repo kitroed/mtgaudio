@@ -108,6 +108,20 @@ has takes, the two merge. Each renamed take keeps its original credit in
 `renamed_from`. Links with `?reader=` and browsers that remembered the old
 name in a menu fall back to the usual takes.
 
+Shared flavor readings now record the printing they were read from, so the
+[flavor shuffle](#random-flavor-text) shows that card. To fill this in for takes
+saved before that, run:
+
+```sh
+docker exec mtg_audio flask --app app flavor-printings --dry-run   # show what would be set
+docker exec mtg_audio flask --app app flavor-printings
+```
+
+Each take gets the first printing whose flavor text matches it: the earliest
+English one, otherwise the earliest in any language. It keeps file
+modification times and leaves alone takes that already have a printing, so
+it's safe to run again.
+
 ## Recording
 
 1. Find a printing by pasting any of these into the search box:
@@ -311,17 +325,18 @@ data/phrases/<lang>/<kind>/3f/         shared by every card with the same text
 each slot folder (0-name/ and so on):
     20261130-201512-a1b2.mp3           a take; its ID is the UTC time it was recorded
                                        plus a random suffix, so IDs sort oldest first
-    20261130-201512-a1b2.json          {"text", "reader", "license", "recorded_at"}
+    20261130-201512-a1b2.json          {"text", "reader", "license", "recorded_at", …}
     20261130-201512-a1b2.source.webm   the original recording, before MP3 conversion
     chosen.json                        optional: {"take", "by", "at"}, the take that plays
 
 data/cache/joined/<id>.mp3             whole cards joined from their pieces
 ```
 
-Every take has a `.json` with its text, credits and how it was processed, and
-a `.source.*` file: the original as recorded or uploaded. Originals are only
-there so a take can be processed again without losing quality, and the app
-never serves them. A slot folder disappears when its
+Every take has a `.json` with its text, credits and how it was processed (and,
+for a shared reading, the `printing` it was read from), and a `.source.*`
+file: the original as recorded or uploaded. Originals are kept so a take can
+be processed again without losing quality; Sound details offers each one as a
+download. A slot folder disappears when its
 last take is deleted.
 
 Card folders are sharded by the first two characters of the ID, the way
@@ -422,6 +437,26 @@ Every audio URL is public, and you can link to it or embed it directly:
 - **Credit the reader:** CC BY requires it. The reader name and license for
   each take are in the JSON at `/api/<scope>/<id>`.
 
+## Random flavor text
+
+**🎭 Flavor** (next to 🎲 Random) opens the flavor shuffle at `/flavor`: a
+random flavor text reading, with the card it's from shown large, the flavor
+text, the reader and the illustrator. **Another →** picks a new one;
+**Keep playing** moves on by itself when a reading ends; **Voice** plays only
+one reader's. It picks from takes, not flavor texts, so a text that several
+people read comes up once for each reading. It skips the last 20 it played
+while there's anything else, and readings with no voice in them.
+
+The card is the printing the reading was made from: a printing's own flavor
+reading is that printing; a shared one is the printing it was read from (see
+`flavor-printings` under [Deploying](#deploying)). For a two-faced card, the
+image is the face with that flavor text. If Scryfall can't be reached, the
+reading still plays, without the card.
+
+Browsers only start playing by themselves after a click on the page, so
+opening `/flavor` directly waits for **Play**; after that, Keep playing carries
+on unattended.
+
 ## Activity feed
 
 `/feed.xml` is an RSS feed of recent recording sessions, newest first, and
@@ -458,6 +493,7 @@ Oracle card; and `<kind>-<hash>` for a phrase.
 | GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
 | GET | `/feed.xml` | RSS feed of recent recording sessions; `?reader=Name` for one reader's |
 | GET | `/api/activity` | the same sessions as JSON, newest first: `[{id, card, where, image, printing, reader, what, takes, start, end}]`; `?reader=Name` for one reader's |
+| GET | `/api/flavor/random` | a random flavor take: the take's details, `audio` (its URL) and `card` (`{id, name, where, artist, image, scryfall_uri}`, or null). `?reader=Name` for one reader's; `?not=<take>,…` (just played, newest first) to skip those while others are left |
 | GET | `/api/readers` | everyone who has recorded a take, most takes first: `[{"reader", "takes"}]` |
 | GET | `/api/<scope>/<id>/audio/<key>` | the take that plays (`?reader=Name` to prefer a reader); supports Range requests, so players can seek |
 | GET | `/api/<scope>/<id>/audio/<key>/<take>` | one take |
@@ -466,7 +502,7 @@ Oracle card; and `<kind>-<hash>` for a phrase.
 | GET | `/api/printing/<id>/printed?set=<code>` | an English printing's printed wording from MTGJSON: `{"faces": [{"text", "type"}, …]}` |
 | GET | `/api/printing/<id>/play/<face>-<slot>` | 302 to the audio this printing plays: `text` (whole card), `all` (whole card, then flavor text), a piece, or `flavor`. `?reader=Name` prefers that reader's takes |
 | GET | `/api/joined/<id>` | a whole card joined from its pieces (immutable) |
-| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`, and optionally `capture` (JSON: how the browser recorded it); adds a take and returns the status plus `take`, the new take's ID. For hashed keys, `text` must hash to the key |
+| PUT | `/api/<scope>/<id>/audio/<key>` | multipart form with `audio` (file), `text`, `reader`, `license`, and optionally `capture` (JSON: how the browser recorded it) and `printing` (the Scryfall ID it was read from, kept for shared readings); adds a take and returns the status plus `take`, the new take's ID. For hashed keys, `text` must hash to the key |
 | PUT | `/api/<scope>/<id>/choose/<key>` | JSON `{"take": ID, "by": name}` makes that take the one that plays; `{"take": null}` lets the newest play |
 | DELETE | `/api/<scope>/<id>/audio/<key>/<take>` | removes one take (and the choice, if it was the chosen one) |
 | GET / PUT | `/api/<scope>/<id>/notes` | raw Markdown; PUT with a blank body deletes the notes (printing and oracle only) |

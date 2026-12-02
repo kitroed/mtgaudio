@@ -19,6 +19,7 @@
       <button type="submit">Look up</button>
       <button id="random" type="button"
               title="A random card that still needs readings. Type a Scryfall search such as t:creature set:dom first to pick from those.">🎲 Random</button>
+      <button id="flavor-open" type="button" title="Play a random flavor text reading, with its card">🎭 Flavor</button>
     </form>
     <div class="row settings">
       <label title="Play this reader's takes wherever they recorded one; elsewhere, each slot's chosen take (or its newest)">Preferred voice
@@ -44,6 +45,27 @@
   </header>
 
   <main>
+    <section id="flavor" hidden aria-labelledby="flavor-name">
+      <a id="flavor-img-link" target="_blank" rel="noopener"><img id="flavor-img" alt=""></a>
+      <div class="detail">
+        <p class="flavor-kicker muted">Random flavor text</p>
+        <h2 id="flavor-name"></h2>
+        <p id="flavor-where" class="muted"></p>
+        <blockquote id="flavor-text"></blockquote>
+        <p id="flavor-credit" class="muted"></p>
+        <audio id="flavor-audio" controls preload="none" aria-label="Flavor text reading"></audio>
+        <div class="row">
+          <button id="flavor-next" type="button" class="primary">Another →</button>
+          <label title="Play another when this one ends"><input id="flavor-auto" type="checkbox"> Keep playing</label>
+          <label title="Only this reader's flavor readings">Voice <select id="flavor-reader"><option value="">Anyone</option></select></label>
+        </div>
+        <p class="row flavor-links">
+          <a id="flavor-card" href="/">Open this card</a>
+          <button id="flavor-close" type="button" class="small">Close</button>
+        </p>
+      </div>
+    </section>
+
     <section id="card" hidden aria-labelledby="name">
       <a id="img-link" target="_blank" rel="noopener"><img id="img" alt=""></a>
       <div class="detail">
