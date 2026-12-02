@@ -546,7 +546,8 @@ async function loadPrinted(card) {
   if (card.lang !== "en" || printedCache.has(card.id)) return;
   let faces = null;
   try {
-    const r = await fetch(`/api/printing/${card.id}/printed?set=${encodeURIComponent(card.set)}`);
+    // v=2: browsers may hold the earlier response, with MTGJSON's stray "\\r"s, for a day.
+    const r = await fetch(`/api/printing/${card.id}/printed?set=${encodeURIComponent(card.set)}&v=2`);
     if (r.ok) faces = (await r.json()).faces;
   } catch {
     // network trouble: carry on without it
@@ -858,7 +859,7 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
   const getText = () => (editable ? script.value : text);
   const slot = { slotId, scope, id, key, label, getText, reading, caution };
 
-  return el("div", { class: compact ? "slot compact" : "slot" },
+  return el("div", { class: compact ? "slot compact" : "slot", ...dropTarget(slot) },
     el("div", { class: "slot-head" },
       el("h5", {}, label),
       el("span", { class: reading ? "pill on" : "pill" }, reading ? "Recorded" : "Not recorded"),
@@ -884,7 +885,7 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
         "aria-pressed": isRec ? "true" : "false",
         onclick: guard(() => toggleRecording(slot)),
       }, isRec ? "■ Stop" : reading ? "● Record another take" : "● Record"),
-      el("label", { class: "btn", for: `file-${slotId}` }, "Upload…"),
+      el("label", { class: "btn", for: `file-${slotId}`, title: "Or drop an audio file on this reading" }, "Upload…"),
       el("input", {
         id: `file-${slotId}`, type: "file", accept: "audio/*", hidden: true,
         onchange: guard((e) => onFileChosen(e, slot)),
@@ -1081,7 +1082,52 @@ async function chooseTake(slot, take) {
 async function onFileChosen(e, slot) {
   const file = e.target.files[0];
   e.target.value = "";
-  if (!file) return;
+  if (file) await uploadFile(slot, file);
+}
+
+// Drag and drop: with editing unlocked, an audio file dropped on a slot adds a take to it.
+const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
+
+function dropTarget(slot) {
+  const over = (e) => {
+    if (!hasFiles(e) || !canEdit()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    e.currentTarget.classList.add("dropping");
+  };
+  return {
+    ondragenter: over,
+    ondragover: over,
+    ondragleave: (e) => {
+      if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("dropping");
+    },
+    ondrop: (e) => {
+      if (!hasFiles(e) || !canEdit()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.classList.remove("dropping");
+      const files = [...e.dataTransfer.files];
+      if (!files.length) return;
+      if (files.length > 1) say(`Only one file at a time: adding ${files[0].name}.`);
+      guard(uploadFile)(slot, files[0]);
+    },
+  };
+}
+
+// A file dropped anywhere else would make the browser open it, leaving the page.
+for (const type of ["dragover", "drop"]) {
+  window.addEventListener(type, (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    if (type === "drop") {
+      say(canEdit() ? "Drop the file on a reading (its box) to add it as a take." : "Unlock editing to upload readings.", true);
+    }
+  });
+}
+
+// An audio file chosen with Upload… or dropped on a slot: adds a take.
+async function uploadFile(slot, file) {
   const ext = (file.name.split(".").pop() || "").toLowerCase();
   if (!AUDIO_EXTS.includes(ext)) {
     say(`Unsupported file type .${ext}. Use one of: ${AUDIO_EXTS.join(", ")}`, true);
