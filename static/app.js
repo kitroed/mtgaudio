@@ -1015,7 +1015,10 @@ function renderTakes(slot, playing) {
         t.blank ? el("span", { class: "badge blank", title: "No voice was found in this take, so it doesn't play while there's a take with one. Listen, and delete it if it's empty." }, "No voice?") : null,
         !t.blank && QUIET_STOPS[t.stop] ? el("span", { class: "badge quiet", title: `This take finished below the −15 LUFS target: ${QUIET_STOPS[t.stop]}. A louder, steadier take would match the others better.` }, "Quieter") : null,
       ),
-      el("audio", { controls: true, preload: "none", "aria-label": `Take by ${t.reader || "unnamed reader"}`, src: takeUrl(slot.scope, slot.id, slot.key, t) }),
+      // The take that plays already has the player above the list.
+      t === playing
+        ? el("p", { class: "caption muted" }, "Plays above")
+        : el("audio", { controls: true, preload: "none", "aria-label": `Take by ${t.reader || "unnamed reader"}`, src: takeUrl(slot.scope, slot.id, slot.key, t) }),
       renderTakeInfo(takeUrl(slot.scope, slot.id, slot.key, t)),
       el("div", { class: "row edit-only" },
         t.take === reading.chosen
@@ -1618,6 +1621,11 @@ $("home").addEventListener("click", (e) => {
   e.preventDefault();
   goHome();
 });
+// One thing plays at a time: starting any player pauses the rest, which keep
+// their place. "play" doesn't bubble, so this listens on the way down.
+document.addEventListener("play", (e) => {
+  for (const a of document.querySelectorAll("audio")) if (a !== e.target) a.pause();
+}, true);
 window.addEventListener("beforeunload", (e) => {
   if (notesDirty() || recording) e.preventDefault();
 });
