@@ -1301,6 +1301,10 @@ def printed_wording(set_code: str) -> dict[str, list[dict]]:
         if not sid:
             continue
         text, type_line = card.get("originalText"), card.get("originalType")
+        if text:
+            # MTGJSON's Gatherer text has a literal backslash-r before many line breaks
+            # (e.g. "Flying\\r\nExalted"), which made identical wording look different.
+            text = normalize_newlines(text.replace("\\r", ""))
         if text and " // " in text:
             text = None  # split and Room cards: both halves in one string, not per face
         if type_line:
