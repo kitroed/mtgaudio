@@ -68,12 +68,6 @@ function faces(card) {
   return card.card_faces?.length ? card.card_faces : [card];
 }
 
-// Card text: name, cost, type line, rules text, and stats. With printed=true, uses
-// the printed wording when Scryfall has it (it only does for non-English printings).
-function textScript(face, printed) {
-  return Object.values(faceTexts(face, printed)).join("\n");
-}
-
 // The text of each piece a face has, in reading order. Non-English printings use
 // their printed name, type line and rules text. Mirrors face_texts() in app.py;
 // the phrase keys depend on it.
@@ -183,28 +177,29 @@ function flavorRef(card, face, i) {
   return key && o ? { oid: o.oid, key } : null;
 }
 
-// Where face i's shared reading lives. Usually (card.oracle_id, "<i>-text"); but on
-// reversible cards each face is its own Oracle card, with its own oracle_id.
+// Where face i's shared readings live: the Oracle card and its face index there.
+// Usually (card.oracle_id, i); but on reversible cards each face is its own
+// Oracle card, with its own oracle_id, so the face index there is 0.
 function oracleRef(card, face, i) {
   if (face !== card && face.oracle_id && face.oracle_id !== card.oracle_id) {
-    return { oid: face.oracle_id, key: "0-text" };
+    return { oid: face.oracle_id, face: 0 };
   }
-  return card.oracle_id ? { oid: card.oracle_id, key: `${i}-text` } : null;
+  return card.oracle_id ? { oid: card.oracle_id, face: i } : null;
 }
 
 function oracleIds(card) {
   return [...new Set(faces(card).map((f, i) => oracleRef(card, f, i)?.oid).filter(Boolean))];
 }
 
-// Which of a face's card-text readings are recorded, given lookup results st:
-// each piece (the printing's own, else the shared one), and any whole-card
-// readings in one take. Name and rules text only fall back to the (English)
-// Oracle card for English printings. Mirrors face_refs() in app.py.
+// Which of a face's pieces are recorded, given lookup results st: the printing's
+// own, else the shared one. Name and rules text only fall back to the (English)
+// Oracle card for English printings. The card text plays (joined) once every
+// piece is recorded. Mirrors face_refs() in app.py.
 function faceReadings(card, face, i, st) {
   const ps = st.printings[card.id]?.readings ?? {};
   const o = oracleRef(card, face, i);
   const os = (o && st.oracle[o.oid]?.readings) ?? {};
-  const j = o?.key.split("-")[0];  // the Oracle card's face index: 0 on reversible cards
+  const j = o?.face;
   const en = card.lang === "en";
   const phrases = phraseRefs(card, face);
   const pieces = {};
@@ -213,14 +208,7 @@ function faceReadings(card, face, i, st) {
       ? st.phrases?.[card.lang]?.[phrases[piece].key] ?? null
       : ps[`${i}-${piece}`] ?? (en && o ? os[`${j}-${piece}`] : null) ?? null;
   }
-  const complete = Object.values(pieces).every(Boolean);
-  const ownWhole = ps[`${i}-text`] ?? null;
-  const sharedWhole = (o && os[o.key]) ?? null;
-  // What the whole-card link plays (see whole_card() in app.py).
-  const rulesOwn = !("rules" in pieces) || !!ps[`${i}-rules`];
-  const plays = complete && (rulesOwn || !ownWhole) ? "pieces"
-    : ownWhole ? "own whole" : sharedWhole ? "shared whole" : null;
-  return { pieces, complete, ownWhole, sharedWhole, plays, covered: plays === "pieces" || plays === "own whole" || (en && !!sharedWhole) };
+  return { pieces, complete: Object.values(pieces).every(Boolean) };
 }
 
 // --- takes -------------------------------------------------------------------------------
@@ -255,14 +243,14 @@ function pickTake(reading, main = "") {
 }
 
 // Whose voice face i's text is mainly in: the reader of the rules text that plays,
-// else of the name, else of the first recorded piece, else of a whole-card take.
+// else of the name, else of the first recorded piece.
 // Every slot of the face, shared phrases and flavor included, prefers this reader
 // after the preferred voice, so the card sounds like one person. Mirrors
 // face_main_voice() in app.py.
 function faceMain(card, face, i) {
   const st = { printings: { [card.id]: printingStatus }, oracle: oracleStatus, phrases: phraseStatus };
   const fr = faceReadings(card, face, i, st);
-  const r = fr.pieces.rules ?? fr.pieces.name ?? Object.values(fr.pieces).find(Boolean) ?? fr.ownWhole ?? fr.sharedWhole;
+  const r = fr.pieces.rules ?? fr.pieces.name ?? Object.values(fr.pieces).find(Boolean);
   return r ? readerKey(defaultTake(r).reader) : "";
 }
 
@@ -276,14 +264,14 @@ function takeUrl(scope, id, key, take) {
 }
 
 // How many of a printing's readings are covered: each face's card text (all its
-// pieces, or a whole-card reading) and its flavor text.
+// pieces) and its flavor text.
 function coverage(card, st) {
   const ps = st.printings[card.id]?.readings ?? {};
   let need = 0;
   let have = 0;
   faces(card).forEach((face, i) => {
     need++;
-    if (faceReadings(card, face, i, st).covered) have++;
+    if (faceReadings(card, face, i, st).complete) have++;
     if (flavorScript(face, card, i)) {
       const f = flavorRef(card, face, i);
       need++;
@@ -578,53 +566,33 @@ function renderFaces() {
 function renderCardText(card, face, i) {
   const st = { printings: { [card.id]: printingStatus }, oracle: oracleStatus, phrases: phraseStatus };
   const fr = faceReadings(card, face, i, st);
-  const oref = oracleRef(card, face, i);
   const texts = pieceTexts(card, face);
   const total = Object.keys(fr.pieces).length;
   const done = Object.values(fr.pieces).filter(Boolean).length;
   const flavor = faceFlavor(card, face, i).playing;
-
-  let plays;
-  if (fr.plays === "pieces") plays = "This printing plays the pieces below, joined into one recording.";
-  else if (fr.plays) {
-    const which = fr.plays === "own whole" ? "this printing's whole-card reading"
-      : card.lang === "en" ? "the shared whole-card reading" : "the shared English whole-card reading";
-    plays = fr.complete
-      ? `This printing plays ${which}, because it's in this printing's own wording.`
-      : `This printing plays ${which} until every piece is recorded (${done} of ${total} so far).`;
-  } else plays = `${done} of ${total} pieces recorded.`;
-
-  const wholeSlots = [
-    fr.ownWhole && { scope: "printing", id: card.id, key: `${i}-text`, label: "Whole card, this printing only", reading: fr.ownWhole },
-    fr.sharedWhole && { scope: "oracle", id: oref.oid, key: oref.key, label: "Whole card, shared", reading: fr.sharedWhole, checkStale: true },
-  ].filter(Boolean).map((slot) => renderSlot({
-    ...slot,
-    main: faceMain(card, face, i),
-    sub: "One take of the whole card, from before pieces · "
-      + (fr.complete ? "superseded by the pieces" : "plays until every piece is recorded"),
-    text: slot.reading.text ?? textScript(face, slot.scope === "printing"),
-  }));
+  const plays = fr.complete
+    ? "This printing plays the pieces below, joined into one recording."
+    : `${done} of ${total} pieces recorded.`;
 
   return el("div", { class: "block" },
     el("div", { class: "block-head" },
       el("h4", {}, "Card text"),
-      fr.plays ? playLink(card, withFlavor && flavor ? `${i}-all` : `${i}-text`) : null,
-      el("span", { class: fr.covered ? "pill on" : "pill" }, fr.covered ? "Covered" : "Needs readings"),
+      fr.complete ? playLink(card, withFlavor && flavor ? `${i}-all` : `${i}-text`) : null,
+      el("span", { class: fr.complete ? "pill on" : "pill" }, fr.complete ? "Covered" : "Needs readings"),
     ),
     el("p", { class: "caption muted" }, plays),
-    fr.plays ? wholeCardPlayer(card, face, i, fr, flavor) : null,
+    fr.complete ? wholeCardPlayer(card, face, i, fr, flavor) : null,
     ...Object.keys(texts).map((piece) => renderPiece(card, face, i, piece, texts[piece])),
-    ...wholeSlots,
   );
 }
 
 // Plays what the whole-card link plays: the pieces joined (in one voice where
-// possible), or a one-take reading; with "+ flavor" ticked, then the flavor text.
+// possible); with "+ flavor" ticked, then the flavor text.
 // The ?v= changes whenever a take is added, deleted or chosen, so the player
 // fetches the new audio instead of reusing what it loaded before.
 function wholeCardPlayer(card, face, i, fr, flavor) {
   const both = withFlavor && flavor;
-  const stamps = [...Object.values(fr.pieces), fr.ownWhole, fr.sharedWhole, both ? flavor : null]
+  const stamps = [...Object.values(fr.pieces), both ? flavor : null]
     .map((r) => (r ? `${r.chosen}:${r.takes.map((t) => t.take).join(",")}` : "")).join("|");
   return el("div", { class: "whole-player" },
     el("span", { class: "whole-label" }, both ? "Whole card + flavor" : "Whole card"),
@@ -668,7 +636,7 @@ function renderPiece(card, face, i, piece, text) {
   if (piece === "rules") return renderRules(card, face, i, text);
   // The name: shared by every printing in English, per printing in other languages.
   const oref = oracleRef(card, face, i);
-  const j = oref?.key.split("-")[0];
+  const j = oref?.face;
   const own = printingStatus.readings[`${i}-name`];
   const sharedOk = card.lang === "en" && oref;
   return el("div", { class: "piece" },
@@ -710,7 +678,7 @@ function renderPhrase(card, face, i, piece, text) {
 // differs (another language, or an older printed wording from MTGJSON).
 function renderRules(card, face, i, text) {
   const oref = oracleRef(card, face, i);
-  const j = oref?.key.split("-")[0];
+  const j = oref?.face;
   const sharedKey = `${j}-rules`;
   const shared = oref && oracleStatus[oref.oid]?.readings[sharedKey];
   const ownKey = `${i}-rules`;
@@ -1308,8 +1276,7 @@ async function resolveMany(items) {
 function readingName(key) {
   if (key.startsWith("flavor-")) return "flavor";
   const [face, slot] = key.split("-");
-  const name = slot === "text" ? "whole card" : slot;
-  return face === "0" ? name : `${name} (face ${Number(face) + 1})`;
+  return face === "0" ? slot : `${slot} (face ${Number(face) + 1})`;
 }
 
 let libraryItems = [];  // from /api/library, newest first

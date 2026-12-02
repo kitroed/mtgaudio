@@ -84,17 +84,6 @@ re-recording and blank ones worth deleting. It's safe to run again: processed ta
 changing the processing settings in `app.py`, bump `PROCESS_VERSION` and run it
 again, or pass `--force` to reprocess everything from the originals.
 
-Readings saved before takes existed sat next to each other in the card's
-folder (`0-name.mp3`). To move each into its slot's folder as that slot's
-first take (`0-name/<take>.mp3`), run once after upgrading:
-
-```sh
-docker exec mtg_audio flask --app app migrate-takes --dry-run   # show what would move
-docker exec mtg_audio flask --app app migrate-takes
-```
-
-It's safe to run again: only readings still in the old layout move.
-
 To move flavor readings made before flavor readings were shared, run:
 
 ```sh
@@ -168,9 +157,6 @@ name in a menu fall back to the usual takes.
      same flavor text, including reprints released later. The caption says how
      many printings share it. **+ Add a reading of the flavor text for this
      printing only** records one that plays for this printing alone.
-   - **Whole card:** readings of the whole card in one take, made before
-     pieces existed. They appear only if one exists, and play until every
-     piece is recorded.
 3. Press **Record** (your browser asks for the microphone) or **Upload** an
    existing file (mp3, m4a, ogg, opus, webm, wav or flac, up to 50 MB), or
    drag the file onto the reading's box and drop it there. The
@@ -290,8 +276,7 @@ same name each time (case and spacing don't matter).
 
 The **Printings** row shows every printing of the card with how many of its
 readings are covered, such as `🎧 1/2` or `✓ 2/2`. Each face's card text
-counts as covered when all its pieces are recorded, or when a whole-card
-reading exists. Flavor text counts as covered by a shared reading of the same
+counts as covered when all its pieces are recorded. Flavor text counts as covered by a shared reading of the same
 text. A non-English printing needs readings in its own language for its card
 text to count as covered.
 
@@ -314,12 +299,10 @@ data/oracle/a/b/<oracle_id>/           shared by every printing
     0-rules/                           rules text, current Oracle wording
     1-name/, 1-rules/                  second face (multi-face cards)
     flavor-3f9a1c2b7d04/               a flavor text, shared by every printing that has it
-    0-text/                            the whole card in one take (from before pieces)
 
 data/printings/c/d/<scryfall_id>/      one printing
     0-name/, 0-rules/                  optional: this printing's own wording
     0-flavor/                          optional: this printing's own flavor reading
-    0-text/                            optional: the whole card in one take
     notes.md                           optional notes (pronunciations, retakes, …)
 
 data/phrases/<lang>/<kind>/3f/         shared by every card with the same text
@@ -344,7 +327,7 @@ last take is deleted.
 Card folders are sharded by the first two characters of the ID, the way
 Scryfall's image CDN does it. A card reading's key is `<face>-<slot>`: `face`
 is the index into Scryfall's `card_faces` (always `0` for single-faced cards),
-and `slot` is `name`, `rules`, `flavor` or `text` (whole card). Reversible
+and `slot` is `name`, `rules` or `flavor`. Reversible
 cards are the exception: each face has its own `oracle_id`, so each face's
 shared readings use face `0` under that face's `oracle_id`.
 
@@ -376,11 +359,8 @@ For face `i` of a printing:
 - **Flavor text:** `printings/<scryfall_id>/<i>-flavor` if it exists,
   otherwise `oracle/<oracle_id>/flavor-<hash of face i's flavor text>`.
 - **The whole card:** once every piece the face has is recorded, the pieces
-  are joined in reading order with a short pause between them. Until then, a
-  whole-card reading in one take: the printing's own, else the Oracle card's.
-  A printing's own whole-card reading also wins over complete pieces whose
-  rules text is the shared Oracle one, because it's in the printing's own
-  wording.
+  are joined in reading order with a short pause between them. Until then,
+  there's no whole card.
 - **The whole card with its flavor text:** the whole card as above, a
   one-second pause, then the flavor text. The flavor take is the preferred
   reader's if there is one, otherwise the card's main voice's, otherwise the
@@ -467,9 +447,9 @@ preview.
 ## API
 
 `<scope>` is `printing` (with a Scryfall ID), `oracle` (with an `oracle_id`) or
-`phrase` (with a language code such as `en`). `<key>` is `0-name`, `0-rules`,
-`0-flavor` or `0-text` for a printing; `0-name`, `0-rules`, `0-text` or
-`flavor-<hash>` for an Oracle card; and `<kind>-<hash>` for a phrase.
+`phrase` (with a language code such as `en`). `<key>` is `0-name`, `0-rules`
+or `0-flavor` for a printing; `0-name`, `0-rules` or `flavor-<hash>` for an
+Oracle card; and `<kind>-<hash>` for a phrase.
 
 | Method | Path | |
 |---|---|---|

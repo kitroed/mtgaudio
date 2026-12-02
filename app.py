@@ -10,13 +10,11 @@ Three scopes, each holding "slots" (one per thing to read):
         1-name/, 1-rules/             second face, for multi-face cards
         flavor-3f9a1c2b7d04/          a flavor text, shared by every printing
                                       that has it (key = hash of the text)
-        0-text/                       the whole card in one take (older readings)
 
     data/printings/c/d/<scryfall_id>/ one printing (set + number + language)
         0-name/, 0-rules/             optional: this printing's own wording
                                       (other languages, older wordings)
         0-flavor/                     optional: this printing's own flavor reading
-        0-text/                       optional: the whole card in one take
         notes.md                      optional free-form notes
 
     data/phrases/<lang>/<kind>/3f/<kind>-3f9a1c2b7d04/
@@ -45,8 +43,8 @@ Resolving what to play for face i of a printing (face_refs):
     each piece = printing "<i>-<piece>", else oracle "<i>-<piece>" (English only);
                  phrases: phrase "<kind>-<hash>" in the printing's language
     flavor     = printing "<i>-flavor", else oracle "flavor-<hash>"
-    whole card = the pieces joined (in one voice where possible; see one_voice),
-                 else printing "<i>-text", else oracle "<i>-text"
+    whole card ("<i>-text") = the pieces joined, once every piece is recorded
+                 (in one voice where possible; see one_voice)
     card + flavor ("<i>-all") = the whole card, a longer pause, then the flavor text
 """
 
@@ -96,14 +94,13 @@ CARD_SCOPE = "<any(printing, oracle):scope>"
 PIECES = ("name", "cost", "type", "rules", "pt", "loyalty", "defense")
 PHRASE_KINDS = ("cost", "type", "pt", "loyalty", "defense")
 KEY_RES = {
-    # "<face>-text" is a whole-card reading in one take; the other slots are pieces.
-    "printing": re.compile(r"[0-9]-(?:text|name|rules|flavor)"),
-    "oracle": re.compile(r"[0-9]-(?:text|name|rules)|flavor-[0-9a-f]{12}"),
+    "printing": re.compile(r"[0-9]-(?:name|rules|flavor)"),
+    "oracle": re.compile(r"[0-9]-(?:name|rules)|flavor-[0-9a-f]{12}"),
     "phrase": re.compile(rf"(?:{'|'.join(PHRASE_KINDS)})-[0-9a-f]{{12}}"),
 }
 KEY_HINTS = {
-    "printing": '"0-name", "0-rules", "0-flavor" or "0-text"',
-    "oracle": '"0-name", "0-rules", "0-text" or "flavor-<12 hex>"',
+    "printing": '"0-name", "0-rules" or "0-flavor"',
+    "oracle": '"0-name", "0-rules" or "flavor-<12 hex>"',
     "phrase": '"<cost|type|pt|loyalty|defense>-<12 hex>"',
 }
 HASHED_KEY_RE = re.compile(r"([a-z]+)-([0-9a-f]{12})")  # key derived from the text read
@@ -1032,8 +1029,8 @@ Ref = tuple[str, str, str]  # (scope, id, key)
 def face_refs(card: dict) -> list[dict]:
     """For each face of a printing, where each of its readings could be, best first.
 
-    {"pieces": [(piece, [ref, …]), …] in reading order, "flavor": [ref, …],
-     "whole": [ref, …]}. A printing's own reading comes before the shared one.
+    {"pieces": [(piece, [ref, …]), …] in reading order, "flavor": [ref, …]}.
+    A printing's own reading comes before the shared one.
     Name and rules text fall back to the Oracle card only for English printings;
     phrases are looked up in the printing's language. On reversible cards each
     face is its own Oracle card, so its shared readings use face index 0 under
@@ -1064,8 +1061,6 @@ def face_refs(card: dict) -> list[dict]:
         out.append({
             "pieces": pieces,
             "flavor": [("printing", sid, f"{i}-flavor")] + ([("oracle", oid, flavor_key(flavor))] if oid and flavor else []),
-            # A whole-card reading in one take: the printing's own, or the Oracle card's.
-            "whole": own_then_oracle("text"),
         })
     return out
 
@@ -1151,14 +1146,11 @@ def main_voice(slots: dict[str, Slot]) -> str:
 
 
 def face_main_voice(refs: dict) -> str:
-    """main_voice() of a face's recorded pieces, else the reader of its one-take
-    whole-card reading, else "". Every slot of the face prefers this reader's take
-    (after the listener's preferred reader), so shared clips match the card."""
+    """main_voice() of a face's recorded pieces, else "". Every slot of the face
+    prefers this reader's take (after the listener's preferred reader), so shared
+    clips match the card."""
     hits = {piece: hit[1] for piece, cands in refs["pieces"] if (hit := find_slot(cands))}
-    if hits:
-        return main_voice(hits)
-    hit = find_slot(refs["whole"])
-    return hit[1].default().reader if hit else ""
+    return main_voice(hits) if hits else ""
 
 
 def one_voice(slots: dict[str, Slot], reader: str = "") -> list[Take]:
@@ -1181,41 +1173,31 @@ def one_voice(slots: dict[str, Slot], reader: str = "") -> list[Take]:
 Item = tuple[Ref, Take]  # a take, and the slot it's in
 
 
-def card_text(refs: dict, reader: str = "") -> tuple[list[Item], Item | None]:
-    """What a face's card text plays, in order, and a fallback if joining fails.
-
-    Every piece (see one_voice), once every piece is recorded. Until then, a
-    whole-card reading in one take: the printing's own, else the Oracle card's.
-    A printing's own whole-card reading also wins over complete pieces whose rules
-    text is the shared Oracle one, since it's in the printing's own wording.
-    """
-    own, shared = find_slot(refs["whole"][:1]), find_slot(refs["whole"][1:])
-    single = own or shared
-    single_item = (single[0], single[1].pick(reader, face_main_voice(refs))) if single else None
+def card_text(refs: dict, reader: str = "") -> list[Item]:
+    """What a face's card text plays, in order: every piece (see one_voice), once
+    every piece is recorded; until then, nothing."""
     hits = {piece: find_slot(cands) for piece, cands in refs["pieces"]}
-    complete = FFMPEG and hits and all(hits.values())
-    rules_own = hits.get("rules") is None or hits["rules"][0][0] == "printing"
-    if complete and (rules_own or not own):
-        takes = one_voice({piece: hit[1] for piece, hit in hits.items()}, reader)
-        return [(hit[0], take) for hit, take in zip(hits.values(), takes)], single_item
-    return ([single_item] if single_item else []), None
+    if not (hits and all(hits.values())):
+        return []
+    takes = one_voice({piece: hit[1] for piece, hit in hits.items()}, reader)
+    return [(hit[0], take) for hit, take in zip(hits.values(), takes)]
 
 
-def card_and_flavor(refs: dict, reader: str = "") -> tuple[list[Item], list[float], Item | None]:
-    """The card text, then the flavor text after a longer pause: (items, gaps, fallback).
+def card_and_flavor(refs: dict, reader: str = "") -> tuple[list[Item], list[float]]:
+    """The card text, then the flavor text after a longer pause: (items, gaps).
 
     The flavor take is the preferred reader's if they recorded one, else the
     card's main voice's (see face_main_voice), else the slot's usual take.
     Either part may be missing; then it's just the other.
     """
-    items, fallback = card_text(refs, reader)
+    items = card_text(refs, reader)
     gaps = [JOIN_GAP] * max(len(items) - 1, 0)
     if hit := find_slot(refs["flavor"]):
         ref, slot = hit
         if items:
             gaps.append(FLAVOR_GAP)
         items.append((ref, slot.pick(reader, face_main_voice(refs))))
-    return items, gaps, fallback
+    return items, gaps
 
 
 @app.get("/api/joined/<digest>")
@@ -1230,19 +1212,19 @@ def take_redirect(ref: Ref, take: Take):
     return redirect(url_for("get_take", scope=scope, sid=rid, key=rkey, take=take.id))
 
 
-def play_items(items: list[Item], gaps: list[float], fallback: Item | None):
+def play_items(items: list[Item], gaps: list[float]):
     """Redirect to one take, or to these takes joined."""
     if not items:
         abort(404, description="no reading recorded")
-    if len(items) == 1 or not FFMPEG:
-        return take_redirect(*(items[0] if len(items) == 1 else fallback or items[0]))
+    if len(items) == 1:
+        return take_redirect(*items[0])
+    if not FFMPEG:
+        abort(503, description="joining readings needs ffmpeg")
     try:
         return redirect(url_for("get_joined", digest=joined_audio([take.path for _, take in items], gaps)))
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
         stderr = getattr(e, "stderr", b"") or b""
         app.logger.warning("joining takes failed: %s %s", e, stderr.decode(errors="replace")[-500:])
-    if fallback:
-        return take_redirect(*fallback)
     abort(503, description="couldn't join the readings")
 
 
@@ -1250,7 +1232,7 @@ def play_items(items: list[Item], gaps: list[float], fallback: Item | None):
 def play(sid, key):
     """Redirect to the audio a printing actually plays, for linking and embedding.
 
-    key is "<face>-<slot>": "text" for the whole card (see card_text), "all" for
+    key is "<face>-<slot>": "text" for the whole card, its pieces joined (see card_text), "all" for
     the whole card then its flavor text (see card_and_flavor), "flavor", or one piece
     ("name", "cost", "type", "rules", "pt", "loyalty", "defense").
     The printing's own reading wins; otherwise the shared one. Within a slot,
@@ -1277,8 +1259,8 @@ def play(sid, key):
     if face >= len(refs):
         abort(404, description="the printing has no such face")
     if slot == "text":
-        items, fallback = card_text(refs[face], reader)
-        return play_items(items, [JOIN_GAP] * max(len(items) - 1, 0), fallback)
+        items = card_text(refs[face], reader)
+        return play_items(items, [JOIN_GAP] * max(len(items) - 1, 0))
     if slot == "all":
         return play_items(*card_and_flavor(refs[face], reader))
     candidates = {"flavor": refs[face]["flavor"], **dict(refs[face]["pieces"])}
@@ -1360,38 +1342,6 @@ def slot_folders(scope: str):
     for folder in sorted((DATA / SCOPE_DIRS[scope]).glob("*/*/*/*")):
         if folder.is_dir() and KEY_RES[scope].fullmatch(folder.name):
             yield folder
-
-
-@app.cli.command("migrate-takes")
-@click.option("--dry-run", is_flag=True, help="Only say what would move.")
-def migrate_takes(dry_run):
-    """Move readings saved before takes (<key>.mp3 next to the card's other
-    readings) into their slot folders (<key>/<take>.mp3). Safe to run again.
-
-    Run in the container: docker exec mtg_audio flask --app app migrate-takes
-    """
-    moved = 0
-    for scope, dirname in SCOPE_DIRS.items():
-        for audio in sorted((DATA / dirname).glob("*/*/*/*")):
-            key = audio.stem
-            if not (audio.is_file() and audio.suffix in AUDIO_TYPES and KEY_RES[scope].fullmatch(key)):
-                continue
-            folder = audio.parent
-            meta = read_meta(folder / f"{key}.json")
-            try:
-                when = datetime.fromisoformat(meta["recorded_at"])
-            except (KeyError, TypeError, ValueError):
-                when = datetime.fromtimestamp(audio.stat().st_mtime, timezone.utc)
-            take = new_take_id(when)
-            print(f"{'would move' if dry_run else 'moved    '} {audio.relative_to(DATA)} -> {key}/{take}{audio.suffix}")
-            moved += 1
-            if dry_run:
-                continue
-            dest = folder / key
-            dest.mkdir(exist_ok=True)
-            for path in take_files(folder, key):
-                os.replace(path, dest / (take + path.name[len(key):]))
-    print(f"{moved} {'to move' if dry_run else 'moved'}")
 
 
 @app.cli.command("normalize")
@@ -1545,7 +1495,7 @@ SESSION_GAP = timedelta(hours=1)  # takes closer together than this are one sess
 # What each slot is called in the feed, in reading order.
 SLOT_LABELS = {"name": "name", "cost": "mana cost", "type": "type line", "rules": "rules text",
                "pt": "power/toughness", "loyalty": "loyalty", "defense": "defense",
-               "flavor": "flavor text", "text": "whole card"}
+               "flavor": "flavor text"}
 
 
 @dataclass(frozen=True)
