@@ -217,7 +217,8 @@ kept, so processing can be redone with different settings.
 
 In the takes list, **Sound details** under each take shows this record:
 loudness as recorded and finished, peak, the gains, what was trimmed, the
-voice check, how many encodes it took and why it stopped. A take that stopped
+voice check, how many encodes it took and why it stopped, and a link to
+download the original upload, untrimmed and unlevelled. A take that stopped
 below the target (`squash` or `cap`) is marked **Quieter**; a louder, steadier
 take would match the others better. The status and lookup responses carry
 each take's `"stop"`, for that badge.
@@ -461,7 +462,8 @@ preview.
 | GET | `/api/readers` | everyone who has recorded a take, most takes first: `[{"reader", "takes"}]` |
 | GET | `/api/<scope>/<id>/audio/<key>` | the take that plays (`?reader=Name` to prefer a reader); supports Range requests, so players can seek |
 | GET | `/api/<scope>/<id>/audio/<key>/<take>` | one take |
-| GET | `/api/<scope>/<id>/audio/<key>/<take>/info` | one take's details, with how it was processed (`processing`) |
+| GET | `/api/<scope>/<id>/audio/<key>/<take>/info` | one take's details, with how it was processed (`processing`) and its original upload's `type` and `bytes` (`original`, or null) |
+| GET | `/api/<scope>/<id>/audio/<key>/<take>/original` | one take's original upload, as a download |
 | GET | `/api/printing/<id>/printed?set=<code>` | an English printing's printed wording from MTGJSON: `{"faces": [{"text", "type"}, …]}` |
 | GET | `/api/printing/<id>/play/<face>-<slot>` | 302 to the audio this printing plays: `text` (whole card), `all` (whole card, then flavor text), a piece, or `flavor`. `?reader=Name` prefers that reader's takes |
 | GET | `/api/joined/<id>` | a whole card joined from its pieces (immutable) |

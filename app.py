@@ -787,25 +787,47 @@ def get_audio(scope, sid, key):
     return send_take(slot.pick(reader_param()))
 
 
-@app.get(f"/api/{SCOPE}/<sid>/audio/<key>/<take>")
-def get_take(scope, sid, key, take):
+def find_take(scope: str, sid: str, key: str, take: str) -> Take:
     sid, key, take = valid_sid(scope, sid), valid_key(scope, key), valid_take(take)
     slot = load_slot(slot_dir(scope, sid, key))
     found = next((t for t in slot.takes if t.id == take), None) if slot else None
     if not found:
         abort(404, description="no such take")
-    return send_take(found)
+    return found
+
+
+def original_of(take: Take) -> Path | None:
+    """The take's upload as it came in, before processing (kept as <take>.source.<ext>)."""
+    sources = source_files(take.path.parent, take.id)
+    return sources[0] if sources else None
+
+
+@app.get(f"/api/{SCOPE}/<sid>/audio/<key>/<take>")
+def get_take(scope, sid, key, take):
+    return send_take(find_take(scope, sid, key, take))
 
 
 @app.get(f"/api/{SCOPE}/<sid>/audio/<key>/<take>/info")
 def get_take_info(scope, sid, key, take):
-    """A take's details, with how its audio was processed ("processing", see process_audio)."""
-    sid, key, take = valid_sid(scope, sid), valid_key(scope, key), valid_take(take)
-    slot = load_slot(slot_dir(scope, sid, key))
-    found = next((t for t in slot.takes if t.id == take), None) if slot else None
-    if not found:
-        abort(404, description="no such take")
-    return {**found.info(), "processing": found.meta.get("processing")}
+    """A take's details, with how its audio was processed ("processing", see process_audio)
+    and its original upload ("original": {"type", "bytes"}, or None if none was kept)."""
+    found = find_take(scope, sid, key, take)
+    original = original_of(found)
+    return {**found.info(), "processing": found.meta.get("processing"),
+            "original": {"type": original.suffix[1:], "bytes": original.stat().st_size} if original else None}
+
+
+@app.get(f"/api/{SCOPE}/<sid>/audio/<key>/<take>/original")
+def get_take_original(scope, sid, key, take):
+    """The take as it was uploaded, before trimming and levelling, as a download."""
+    found = find_take(scope, sid, key, take)
+    original = original_of(found)
+    if not original:
+        abort(404, description="no original was kept for this take")
+    reader = " ".join((found.meta.get("reader") or "unnamed reader").split())
+    return send_from_directory(original.parent, original.name, mimetype=AUDIO_TYPES[original.suffix],
+                               conditional=True, max_age=0, as_attachment=True,
+                               download_name=f"{reader} - {key} - {found.id} (original){original.suffix}")
 
 
 @app.put(f"/api/{SCOPE}/<sid>/audio/<key>")

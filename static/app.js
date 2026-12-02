@@ -887,7 +887,7 @@ const STOP_TEXT = {
 // How a take's audio was processed, loaded from /info the first time it's opened.
 function renderTakeInfo(url) {
   const body = el("div", { class: "take-info-body" });
-  const fill = (info) => body.replaceChildren(...takeInfoRows(info));
+  const fill = (info) => body.replaceChildren(...takeInfoRows(info, url));
   const load = () => {
     if (!takeInfo.has(url)) {
       takeInfo.set(url, api(`${url}/info`).then(
@@ -912,8 +912,11 @@ function renderTakeInfo(url) {
   }, el("summary", {}, "Sound details"), body);
 }
 
-function takeInfoRows(info) {
+function takeInfoRows(info, url) {
   const p = info.processing;
+  const o = info.original;
+  const original = o ? el("a", { href: `${url}/original`, download: "" },
+    `Download the original (${o.type.toUpperCase()}, ${o.bytes < 1e6 ? `${Math.max(1, Math.round(o.bytes / 1e3))} KB` : `${(o.bytes / 1e6).toFixed(1)} MB`})`) : null;
   if (!p) return [el("p", { class: "muted" }, "Stored as uploaded, without processing.")];
   const db = (v) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(1)}`;
   const out = p.output ?? {};
@@ -947,6 +950,7 @@ function takeInfoRows(info) {
     const kbps = (p.settings.mp3.match(/-b:a (\d+)k/) || [])[1];
     row("Made with", [p.settings.ffmpeg && `ffmpeg ${p.settings.ffmpeg}`, kbps && `MP3 ${kbps} kbps mono`, `processing version ${p.version}`].filter(Boolean).join(", "));
   }
+  if (original) row("Original", original, el("span", { class: "muted" }, " as recorded, before trimming and levelling"));
   return [el("dl", {}, ...rows)];
 }
 
