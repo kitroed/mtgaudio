@@ -254,6 +254,10 @@ footer p { margin: 12px 0 0; }
   #flavor { grid-template-columns: 1fr; }
   #flavor-img-link { max-width: 300px; }
   #img-link { position: static; max-width: 240px; }
+  /* Whole card player: label and "+ flavor" on one line, the player full width below. */
+  .whole-player { flex-wrap: wrap; }
+  .whole-player audio { order: 1; flex: 1 1 100%; }
+  .whole-player .with-flavor { margin-left: auto; }
 }
 .library-filter { margin: 0 0 8px; font-size: 14px; color: var(--muted); }
 .library-filter label { display: flex; gap: 6px; align-items: center; }
