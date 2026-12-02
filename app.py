@@ -356,7 +356,7 @@ def source_files(folder: Path, key: str) -> list[Path]:
 # that only stops clipping. The finished MP3 is measured, and the make-up gain (and,
 # if the encoder pushed a peak over the ceiling, the limiter) corrected and the take
 # re-encoded until it lands on the target.
-PROCESS_VERSION = 6
+PROCESS_VERSION = 7
 TARGET_LUFS = -15.0       # finished loudness
 CEILING_DBTP = -0.1       # finished peak: the limiter is there to stop clipping, not to add loudness
 PRE_LUFS = -18.0          # level going into the compressor, so its threshold means the same for every take
@@ -375,6 +375,9 @@ KEEP_BEFORE, KEEP_AFTER = 0.15, 0.25  # seconds of silence kept around the speec
 FADE_IN, FADE_OUT = 0.1, 0.15         # seconds faded at a trimmed edge, inside the silence kept there,
                                       # so what's left of any room noise doesn't start or stop abruptly
 MIN_SPEECH = 0.3          # find less sound than this and nothing is trimmed
+CLICK_MAX = 0.1           # a burst of sound shorter than this, at least CLICK_GAP from any longer
+CLICK_GAP = 0.2           # one, is a click or bump, not speech (a consonant sits closer to its
+                          # word): it isn't where speech starts or ends, so it's cut with the silence
 # A take with no voice in it is flagged "blank". Loudness alone can't tell: a quiet microphone
 # with the browser's noise suppression gives speech as quiet as an empty room's hiss (loud parts
 # -53 to -66 LUFS), but speech rises well above its own floor (26 dB or more) and hiss doesn't
@@ -402,7 +405,7 @@ def process_settings() -> dict:
         "compressor": COMPRESSOR, "tolerance_lu": LOUDNESS_TOLERANCE, "max_passes": MAX_PASSES,
         "min_response": MIN_RESPONSE, "silence_db": SILENCE_DB, "speech_band": SPEECH_BAND,
         "keep": [KEEP_BEFORE, KEEP_AFTER], "fade": [FADE_IN, FADE_OUT],
-        "min_speech": MIN_SPEECH, "no_voice_lufs": NO_VOICE_LUFS,
+        "min_speech": MIN_SPEECH, "click_max": CLICK_MAX, "click_gap": CLICK_GAP, "no_voice_lufs": NO_VOICE_LUFS,
         "voice_rise_db": VOICE_RISE_DB, "nothing_lufs": NOTHING_LUFS, "mp3": " ".join(MP3_ARGS),
     }
 
@@ -451,9 +454,19 @@ def level_and_trim(src: Path) -> dict:
     ends = [float(x) for x in re.findall(r"silence_end: (-?[\d.]+)", log)]
     trim = None
     if duration:
-        quiet = [(a, ends[n] if n < len(ends) else duration) for n, a in enumerate(starts)]
-        sound_from = next((b for a, b in quiet if a <= 0.01), 0.0)
-        sound_to = next((a for a, b in quiet if b >= duration - 0.01 and a > sound_from), duration)
+        quiet = sorted((a, ends[n] if n < len(ends) else duration) for n, a in enumerate(starts))
+        sounds, at = [], 0.0  # the runs of sound between the silences
+        for a, b in quiet:
+            if a > at:
+                sounds.append((at, a))
+            at = max(at, b)
+        if at < duration:
+            sounds.append((at, duration))
+        long = [(a, b) for a, b in sounds if b - a >= CLICK_MAX]
+        if long:
+            sounds = [(a, b) for a, b in sounds
+                      if min(max(c - b, a - d, 0.0) for c, d in long) < CLICK_GAP]
+        sound_from, sound_to = (sounds[0][0], sounds[-1][1]) if sounds else (0.0, 0.0)
         if sound_to - sound_from >= MIN_SPEECH:
             start, end = max(0.0, sound_from - KEEP_BEFORE), min(duration, sound_to + KEEP_AFTER)
             if start > 0.01 or end < duration - 0.01:

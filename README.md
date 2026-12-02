@@ -197,9 +197,11 @@ was applied, with channels and sample rate) and shown in its Sound details.
   speech and 0.25 s after, so the pauses between joined pieces are even.
   Silence is judged after levelling to −18 LUFS, and only above 150 Hz: some
   recordings open with a low rumble that dies away before the first word, and
-  it's cut with the silence. If less than 0.3 s of sound is found (or a noisy
-  recording never goes quiet), nothing is trimmed. A cut edge fades in over
-  0.1 s, or out over 0.15 s, inside the silence kept there.
+  it's cut with the silence, as is any burst shorter than 0.1 s at least
+  0.2 s from the speech (a mouse click, a bump; a consonant sits closer to
+  its word). If less than 0.3 s of sound is found (or
+  a noisy recording never goes quiet), nothing is trimmed. A cut edge fades
+  in over 0.1 s, or out over 0.15 s, inside the silence kept there.
 - **Levelled** to −18 LUFS with one gain for the whole take. Boosts stop at
   +20 dB, so a near-silent take doesn't turn into loud hiss.
 - **Lightly compressed:** a fast 3:1 compressor above −12 dBFS takes about
