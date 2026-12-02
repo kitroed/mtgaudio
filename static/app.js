@@ -1063,7 +1063,12 @@ async function toggleRecording(slot) {
   }
   if (!confirmCaution(slot)) return;
 
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  // No automatic gain control: with a quiet microphone it turns the level up while
+  // the reader speaks, so a take gets louder (and its hum with it) as it goes. Each
+  // take is levelled as a whole when it's saved instead.
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { autoGainControl: false, noiseSuppression: true, echoCancellation: true },
+  });
   const type = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus"]
     .find((t) => MediaRecorder.isTypeSupported(t));
   const rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined);

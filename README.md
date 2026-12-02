@@ -181,8 +181,13 @@ name in a menu fall back to the usual takes.
 ### Levels and silence
 
 Readers, rooms and microphones differ, so every take is processed when it's
-saved, so pieces sound alike alone and joined into a whole card:
+saved, so pieces sound alike alone and joined into a whole card. The page
+records with the browser's noise suppression and echo cancellation but
+without its automatic gain control, which turns a quiet microphone up while
+the reader speaks, so a take (and any hum in it) gets louder as it goes.
 
+- **High-passed** at 80 Hz, which takes out mains hum and rumble; speech
+  loses about 0.3 dB.
 - **Trimmed:** silence at the start and end is cut, keeping 0.15 s before the
   speech and 0.25 s after, so the pauses between joined pieces are even.
   Silence is judged after levelling to −18 LUFS, and only above 150 Hz: some

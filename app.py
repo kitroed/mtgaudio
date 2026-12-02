@@ -356,7 +356,7 @@ def source_files(folder: Path, key: str) -> list[Path]:
 # that only stops clipping. The finished MP3 is measured, and the make-up gain (and,
 # if the encoder pushed a peak over the ceiling, the limiter) corrected and the take
 # re-encoded until it lands on the target.
-PROCESS_VERSION = 5
+PROCESS_VERSION = 6
 TARGET_LUFS = -15.0       # finished loudness
 CEILING_DBTP = -0.1       # finished peak: the limiter is there to stop clipping, not to add loudness
 PRE_LUFS = -18.0          # level going into the compressor, so its threshold means the same for every take
@@ -383,6 +383,7 @@ NO_VOICE_LUFS = -50.0     # loud parts quieter than this, and
 VOICE_RISE_DB = 20.0      # less than this above the quiet parts: no voice
 NOTHING_LUFS = -70.0      # loud parts quieter than this: no voice, whatever their shape
 MONO = "aresample=48000,aformat=channel_layouts=mono"  # measure what's played: mono
+HIGHPASS = "highpass=f=80,highpass=f=80"  # takes out mains hum (50/60 Hz) and rumble; speech loses ~0.3 dB
 
 
 @lru_cache(maxsize=None)
@@ -396,7 +397,7 @@ def ffmpeg_version() -> str | None:
 def process_settings() -> dict:
     """The settings a take is processed with, saved with it so it's clear later what was done."""
     return {
-        "ffmpeg": ffmpeg_version(), "target_lufs": TARGET_LUFS, "ceiling_dbtp": CEILING_DBTP,
+        "ffmpeg": ffmpeg_version(), "highpass": HIGHPASS, "target_lufs": TARGET_LUFS, "ceiling_dbtp": CEILING_DBTP,
         "pre_lufs": PRE_LUFS, "max_gain_db": MAX_GAIN_DB, "max_makeup_db": MAX_MAKEUP_DB,
         "compressor": COMPRESSOR, "tolerance_lu": LOUDNESS_TOLERANCE, "max_passes": MAX_PASSES,
         "min_response": MIN_RESPONSE, "silence_db": SILENCE_DB, "speech_band": SPEECH_BAND,
@@ -491,7 +492,7 @@ def process_audio(data: bytes, ext: str, workdir: Path) -> tuple[bytes, dict]:
                 trim += f"afade=t=in:d={FADE_IN},"
             if info["duration"] and end < info["duration"] - 0.01:
                 trim += f"afade=t=out:st={end - start - FADE_OUT:.3f}:d={FADE_OUT},"
-        chain = f"{MONO},{trim}volume={info['gain_db']}dB"
+        chain = f"{MONO},{HIGHPASS},{trim}volume={info['gain_db']}dB"
         sound = info["loudness"] is not None
         makeup, ceiling, compressed = 0.0, CEILING_DBTP, None
         if sound:
