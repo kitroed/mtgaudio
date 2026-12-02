@@ -459,21 +459,27 @@ on unattended.
 
 ## Activity feed
 
-`/feed.xml` is an RSS feed of recent recording sessions, newest first, and
+`/feed.xml` is an RSS feed of recent recordings, newest first, and
 `/feed.xml?reader=Name` is one reader's. The **RSS** link by the Recent
-activity heading follows the Speaker filter. A session is one reader's takes on one
-card, less than an hour apart, for example:
+activity heading follows the Speaker filter. There's one item per reader per
+card, for example:
 
 > **Krenko, Mob Boss — Dylan Kreibaum**
 > Dylan Kreibaum recorded the name, mana cost, type line, rules text,
 > power/toughness and flavor text for Krenko, Mob Boss (Foundations (FDN) #204).
 
 Each item links to the card's `/card/` page and shows the card image. Shared
-phrases (mana cost, type line, P/T, …) appear in the session of a card that
-has that text; any that don't fit a session get a "Shared phrases" item. An
-item appears with a session's first take and grows as more are added, keeping
-the same ID, so a bot that posts each new item posts a session once, early.
-Deleted takes drop out. The feed holds the 50 most recent sessions.
+phrases (mana cost, type line, P/T, …) count toward a card that has that text
+and was read by the same reader within the hour; any that don't fit one get a
+"Shared phrases" item.
+
+An item appears once 15 minutes have passed since its last take (`FEED_QUIET`
+in `app.py`), so it's complete when it first shows up. Its ID is the reader
+and the card, so when that reader comes back to the card later, records more
+or deletes takes, the item updates instead of becoming a new one: a bot that
+posts each new item, such as MonitoRSS in Discord, posts each reader's reading
+of a card once. The feed holds the 50 most recent items. Recent activity on
+the page lists each recording session as it happens.
 
 Any feed reader can follow it. To post new recordings in a Discord channel,
 point a feed bot such as MonitoRSS at it; each post's link gets the card's
@@ -491,7 +497,7 @@ Oracle card; and `<kind>-<hash>` for a phrase.
 | GET | `/api/<scope>/<id>` | `{scope, id, notes, readings: {"0-rules": slot, …}}` (printing and oracle only). A slot is the take that plays by default (`take, audio, text, reader, license, recorded_at`) plus `chosen` (a take ID or null) and `takes` (every take, newest first) |
 | POST | `/api/lookup` | body `{"ids": [...], "oracle_ids": [...], "phrases": {"en": [keys]}}` → `{"printings": {id: status}, "oracle": {oracle_id: status}, "phrases": {"en": {key: reading}}}` (only recorded phrases) |
 | GET | `/api/library` | every printing and Oracle card with readings or notes, newest first |
-| GET | `/feed.xml` | RSS feed of recent recording sessions; `?reader=Name` for one reader's |
+| GET | `/feed.xml` | RSS feed of recent recordings, one item per reader per card; `?reader=Name` for one reader's |
 | GET | `/api/activity` | the same sessions as JSON, newest first: `[{id, card, where, image, printing, reader, what, takes, start, end}]`; `?reader=Name` for one reader's |
 | GET | `/api/flavor/random` | a random flavor take: the take's details, `audio` (its URL) and `card` (`{id, name, where, artist, image, scryfall_uri}`, or null). `?reader=Name` for one reader's; `?not=<take>,…` (just played, newest first) to skip those while others are left |
 | GET | `/api/readers` | everyone who has recorded a take, most takes first: `[{"reader", "takes"}]` |

@@ -1502,6 +1502,9 @@ def rename_reader(old, new, dry_run):
 
 FEED_ITEMS = 50
 SESSION_GAP = timedelta(hours=1)  # takes closer together than this are one session
+# The RSS feed leaves an item out until it's been this long since its last take, so
+# a bot that posts each new item once (MonitoRSS in Discord) posts it complete.
+FEED_QUIET = timedelta(minutes=15)
 # What each slot is called in the feed, in reading order.
 SLOT_LABELS = {"name": "name", "cost": "mana cost", "type": "type line", "rules": "rules text",
                "pt": "power/toughness", "loyalty": "loyalty", "defense": "defense",
@@ -1635,11 +1638,40 @@ def sessions(activity: list[Activity]) -> list[dict]:
     return found
 
 
-def recent_sessions(reader: str = "", limit: int = FEED_ITEMS) -> list[dict]:
-    """The most recent sessions (only the reader's, given one in reader_key form), newest first."""
+def looked_up_activity(reader: str = "") -> list[Activity]:
+    """all_activity, with the cards it mentions looked up (see lookup_cards)."""
     activity = all_activity(reader)
     lookup_cards({a.sid for a in activity if a.scope == "printing"}, {a.sid for a in activity if a.scope == "oracle"})
-    return sorted(sessions(activity), key=lambda s: s["end"], reverse=True)[:limit]
+    return activity
+
+
+def recent_sessions(reader: str = "", limit: int = FEED_ITEMS) -> list[dict]:
+    """The most recent sessions (only the reader's, given one in reader_key form), newest first."""
+    return sorted(sessions(looked_up_activity(reader)), key=lambda s: s["end"], reverse=True)[:limit]
+
+
+def feed_readings(reader: str = "", limit: int = FEED_ITEMS) -> list[tuple[str, dict]]:
+    """The feed's items, newest first: (guid, session_view), one per reader per card.
+
+    All of a reader's sessions on a card make one item, whose guid is the reader and
+    the card, so a bot posts each reader's reading of a card once, however it's added
+    to or trimmed later. (Shared phrases that join no card's session make one item
+    per reader and language.) An item appears once FEED_QUIET has passed since its
+    last take. Cards Scryfall couldn't be asked about are left out until it can:
+    until then their takes can't be grouped by card.
+    """
+    readings: dict[tuple[str, str], dict] = {}
+    for s in sorted(sessions(looked_up_activity(reader)), key=lambda s: s["start"]):
+        key = (reader_key(s["reader"]), s["card"] or f"phrases:{s['takes'][0].sid}")
+        if key in readings:
+            readings[key]["takes"] += s["takes"]
+            readings[key]["end"] = s["end"]
+        else:
+            readings[key] = {**s, "takes": list(s["takes"])}
+    cutoff = datetime.now(timezone.utc) - FEED_QUIET
+    out = [(f"mtg-audio:{who}:{card}", session_view(r)) for (who, card), r in readings.items()
+           if r["end"] <= cutoff and all(a.scope == "phrase" or a.sid in CARD_INFO for a in r["takes"])]
+    return sorted(out, key=lambda e: e[1]["end"], reverse=True)[:limit]
 
 
 def session_view(s: dict) -> dict:
@@ -1674,8 +1706,8 @@ def session_view(s: dict) -> dict:
     return view
 
 
-def feed_item(v: dict, base: str) -> str:
-    """One session (a session_view) as an RSS <item>."""
+def feed_item(guid: str, v: dict, base: str) -> str:
+    """One reading (a session_view) as an RSS <item>."""
     reader = v["reader"] or "An unnamed reader"
     what = names_list(v["what"])
     if v["card"] is None:
@@ -1691,7 +1723,7 @@ def feed_item(v: dict, base: str) -> str:
         "<item>",
         f"<title>{html.escape(title)}</title>",
         f"<link>{html.escape(link)}</link>",
-        f'<guid isPermaLink="false">mtg-audio:{html.escape(v["id"])}</guid>',
+        f'<guid isPermaLink="false">{html.escape(guid)}</guid>',
         f"<pubDate>{format_datetime(datetime.fromisoformat(v['end']).astimezone(timezone.utc))}</pubDate>",
         f"<category>{html.escape(reader)}</category>",
         f"<description>{html.escape(body)}</description>",
@@ -1701,13 +1733,15 @@ def feed_item(v: dict, base: str) -> str:
 
 @app.get("/feed.xml")
 def feed():
-    """RSS: recent recording sessions, newest first. ?reader=Name for one reader's.
+    """RSS: each reader's recordings of a card, newest first. ?reader=Name for one reader's.
 
-    A session's item appears with its first take and grows as more are added
-    (its guid stays the same), so feed readers show the latest version.
+    See feed_readings: one item per reader per card, which appears once the first
+    session has been quiet a while and then grows. The page's Recent activity
+    (/api/activity) shows each session, straight away.
     """
     reader = reader_param()
-    recent = [session_view(s) for s in recent_sessions(reader)]
+    items = feed_readings(reader)
+    recent = [v for _, v in items]
     base = request.host_url.rstrip("/")
     who = next((v["reader"] for v in recent if v["reader"]), request.args.get("reader", "").strip()) if reader else ""
     title = f"{SITE}: {who}" if reader else f"{SITE}: new recordings"
@@ -1721,7 +1755,7 @@ def feed():
         f'<atom:link href="{html.escape(self_url)}" rel="self" type="application/rss+xml"/>',
         "<language>en</language>",
         f"<lastBuildDate>{format_datetime(datetime.fromisoformat(recent[0]['end']).astimezone(timezone.utc))}</lastBuildDate>" if recent else "",
-        *(feed_item(v, base) for v in recent),
+        *(feed_item(guid, v, base) for guid, v in items),
         "</channel></rss>\n",
     ])
     resp = Response(xml, mimetype="application/rss+xml")
