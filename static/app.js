@@ -534,6 +534,10 @@ async function show(card) {
   $("sf").href = card.scryfall_uri;
   $("faces").replaceChildren();
   history.replaceState(null, "", `/card/${card.id}`);  // shareable, with a link preview
+  // Opened from a list further down (Library, Recent activity, Printings): bring the
+  // card into view. From the search box or the card's own buttons it's already there.
+  const top = $("card").getBoundingClientRect().top;
+  if (top < 0 || top > window.innerHeight / 2) $("card").scrollIntoView({ behavior: "smooth", block: "start" });
 
   await Promise.all([refreshStatus(), loadNotes(), loadPrints(card), loadPrinted(card)]);
 }

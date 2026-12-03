@@ -92,6 +92,7 @@ button.recording { background: var(--danger); border-color: var(--danger); color
   border-radius: 10px;
   padding: 20px;
   margin-top: 8px;
+  scroll-margin-top: 12px;  /* room above it when scrolled to (see show) */
 }
 #card[hidden] { display: none; }
 
