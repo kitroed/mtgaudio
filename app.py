@@ -1578,6 +1578,7 @@ class Activity:
     take: str
     reader: str    # as written on the take
     when: datetime
+    printing: str | None = None  # the printing it was read from, if known
 
 
 def all_activity(reader: str = "") -> list[Activity]:
@@ -1601,7 +1602,10 @@ def all_activity(reader: str = "") -> list[Activity]:
                     when = datetime.fromisoformat(meta["recorded_at"])
                 except (KeyError, TypeError, ValueError):
                     continue
-                out.append(Activity(scope, sid, folder.name, take, name, when))
+                printing = sid if scope == "printing" else meta.get("printing")
+                if not (isinstance(printing, str) and UUID_RE.fullmatch(printing)):
+                    printing = None
+                out.append(Activity(scope, sid, folder.name, take, name, when, printing))
     return sorted(out, key=lambda a: a.when)
 
 
@@ -1699,7 +1703,7 @@ def sessions(activity: list[Activity]) -> list[dict]:
 def looked_up_activity(reader: str = "") -> list[Activity]:
     """all_activity, with the cards it mentions looked up (see lookup_cards)."""
     activity = all_activity(reader)
-    lookup_cards({a.sid for a in activity if a.scope == "printing"}, {a.sid for a in activity if a.scope == "oracle"})
+    lookup_cards({a.printing for a in activity if a.printing}, {a.sid for a in activity if a.scope == "oracle"})
     return activity
 
 
@@ -1737,6 +1741,9 @@ def session_view(s: dict) -> dict:
 
     "card" is the card's name and "printing" a printing to open, both None for a
     session of shared phrases only; "what" lists what was recorded, in reading order.
+    The printing is the one the latest take was read from, so the page opens on the
+    flavor text that was read; for takes saved before the page said which, any
+    printing of the card.
     """
     takes = s["takes"]
     counts: dict[tuple[int, str], int] = {}
@@ -1756,7 +1763,8 @@ def session_view(s: dict) -> dict:
         "card": None, "where": None, "image": None, "printing": None,
     }
     if s["card"] is not None:
-        printing = next((a.sid for a in takes if a.scope == "printing"), None)
+        printing = next((a.printing for a in sorted(takes, key=lambda a: a.when, reverse=True)
+                         if a.scope != "phrase" and a.printing and CARD_INFO.get(a.printing)), None)
         info = CARD_INFO.get(printing or first.sid) or CARD_INFO.get(s["card"])
         summary = info["summary"] if info else {"name": s["card"], "where": None, "image": None}
         view.update(card=summary["name"], where=summary["where"], image=summary["image"],
