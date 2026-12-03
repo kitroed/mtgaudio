@@ -738,7 +738,7 @@ def card_preview(sid: str) -> dict | None:
     readers: dict[str, str] = {}
     has_text = has_flavor = False
     for face in refs:
-        has_text |= bool(card_text(face)[0])
+        has_text |= bool(card_text(face))
         has_flavor |= find_slot(face["flavor"]) is not None
         for _, take in card_and_flavor(face)[0]:
             if name := " ".join((take.meta.get("reader") or "").split()):
