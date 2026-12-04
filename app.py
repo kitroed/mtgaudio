@@ -1979,6 +1979,278 @@ def download():
                                as_attachment=True, download_name=f"{EXPORT_NAME}-{latest:%Y-%m-%d}.zip")
 
 
+# --- backup and restore -------------------------------------------------------
+#
+# Distinct from /download.zip: a backup is for people with the write password, and
+# holds everything needed to rebuild data/: every take with its original upload,
+# chosen.json and notes. data/cache isn't included (it's rebuilt as needed).
+#
+#     BACKUP.json        {"format", "version", "created_at", "files": {path: {"mtime_ns", "size"}}}
+#     data/<path>        each file, at its path under data/
+#
+# The manifest keeps exact modification times, which zip can't (the Library and the
+# feed order by them). Restoring checks every path, unpacks into a staging folder
+# (so a bad archive changes nothing), then either merges (adds files that are
+# missing, never overwrites) or replaces (data/ becomes exactly the backup).
+
+BACKUP_FORMAT = "mtg-card-readings-backup"
+BACKUP_VERSION = 1
+BACKUP_MANIFEST = "BACKUP.json"
+BACKUP_PREFIX = "data/"
+BACKUP_LINK_SECONDS = 300
+BACKUP_PART_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+BACKUP_CHUNK = 1024 * 1024
+MAX_RESTORE_BYTES = int(os.environ.get("MTG_AUDIO_MAX_RESTORE_BYTES", 20 * 1024**3))  # 20 GiB
+STORED_TYPES = set(AUDIO_TYPES)  # compressed already
+
+
+def backup_files() -> list[Path]:
+    """Every file a backup holds: the scope folders' regular files, minus half-written temp files."""
+    files = []
+    for top in SCOPE_DIRS.values():
+        root = DATA / top
+        if root.is_dir():
+            files += sorted(p for p in root.rglob("*")
+                            if p.is_file() and not p.is_symlink()
+                            and all(BACKUP_PART_RE.fullmatch(part) for part in p.relative_to(DATA).parts))
+    return files
+
+
+def backup_path(rel: str) -> Path | None:
+    """Where a backed-up file goes under data/, or None if the path isn't one a backup can hold."""
+    parts = rel.split("/")
+    if len(parts) < 2 or parts[0] not in SCOPE_DIRS.values() or not all(BACKUP_PART_RE.fullmatch(p) for p in parts):
+        return None
+    return DATA.joinpath(*parts)
+
+
+class _Chunks:
+    """A write-only file for zipfile that hands back what's been written so far."""
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def write(self, b) -> int:
+        self.buf += b
+        return len(b)
+
+    def flush(self) -> None:
+        pass
+
+    def take(self) -> bytes:
+        out = bytes(self.buf)
+        self.buf.clear()
+        return out
+
+
+def backup_stream(files: list[Path]):
+    """The backup zip, generated piece by piece (nothing is built on disk)."""
+    stats = {str(p.relative_to(DATA)): p.stat() for p in files}
+    manifest = {
+        "format": BACKUP_FORMAT,
+        "version": BACKUP_VERSION,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "files": {rel: {"mtime_ns": s.st_mtime_ns, "size": s.st_size} for rel, s in stats.items()},
+    }
+    out = _Chunks()
+    with zipfile.ZipFile(out, "w") as z:  # out can't seek, so zipfile writes data descriptors
+        z.writestr(BACKUP_MANIFEST, json.dumps(manifest, indent=1), compress_type=zipfile.ZIP_DEFLATED)
+        yield out.take()
+        for p in files:
+            rel = str(p.relative_to(DATA))
+            info = zipfile.ZipInfo(BACKUP_PREFIX + rel, time.gmtime(stats[rel].st_mtime)[:6])
+            info.compress_type = zipfile.ZIP_STORED if p.suffix in STORED_TYPES else zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            try:
+                with p.open("rb") as src, z.open(info, "w", force_zip64=stats[rel].st_size > 2**31) as dst:
+                    while chunk := src.read(BACKUP_CHUNK):
+                        dst.write(chunk)
+                        yield out.take()
+            except FileNotFoundError:  # deleted since the listing; its manifest entry is ignored on restore
+                continue
+            yield out.take()
+    yield out.take()
+
+
+def backup_ticket(expires: int) -> str:
+    sig = hmac.new(WRITE_TOKEN.encode(), f"backup:{expires}".encode(), hashlib.sha256).hexdigest()
+    return f"{expires}.{sig}"
+
+
+def valid_backup_ticket(ticket: str) -> bool:
+    expires, _, _ = ticket.partition(".")
+    return (expires.isdigit() and int(expires) >= time.time()
+            and hmac.compare_digest(ticket.encode(), backup_ticket(int(expires)).encode()))
+
+
+@app.get("/api/backup/link")
+def backup_link():
+    """A link to /backup.zip that works for a few minutes without the password, so the
+    browser can download it as a file (a plain link can't send the Authorization header)."""
+    if not authorized():
+        abort(401, description="password required")
+    ticket = backup_ticket(int(time.time()) + BACKUP_LINK_SECONDS)
+    return {"url": f"/backup.zip?ticket={ticket}"}, {"Cache-Control": "no-store"}
+
+
+@app.get("/backup.zip")
+def backup():
+    """Everything in data/ but the cache, for restoring with PUT /api/backup or `flask restore`.
+    Needs the password (Authorization: Bearer …) or a ticket from /api/backup/link."""
+    if not (authorized() or valid_backup_ticket(request.args.get("ticket", ""))):
+        abort(401, description="password required")
+    name = f"{BACKUP_FORMAT}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.zip"
+    resp = Response(backup_stream(backup_files()), mimetype="application/zip")
+    resp.headers["Content-Disposition"] = f'attachment; filename="{name}"'
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+class BackupError(ValueError):
+    pass
+
+
+def restore_backup(archive: Path, replace: bool = False, dry_run: bool = False) -> dict:
+    """Restore a backup zip into data/. Returns counts: added, skipped (merge: already
+    there), removed (replace: files that weren't in the backup). Raises BackupError if
+    the archive isn't a usable backup, before anything is changed."""
+    try:
+        z = zipfile.ZipFile(archive)
+    except (zipfile.BadZipFile, OSError) as e:
+        raise BackupError(f"not a zip file: {e}") from None
+    with z:
+        try:
+            manifest = json.loads(z.read(BACKUP_MANIFEST))
+        except (KeyError, ValueError):
+            raise BackupError(f"no {BACKUP_MANIFEST}: not a backup made by this app") from None
+        if not isinstance(manifest, dict) or manifest.get("format") != BACKUP_FORMAT:
+            raise BackupError(f"{BACKUP_MANIFEST} isn't a {BACKUP_FORMAT} manifest")
+        if not isinstance(manifest.get("version"), int) or manifest["version"] > BACKUP_VERSION:
+            raise BackupError(f"backup format version {manifest.get('version')!r} is newer than this app understands")
+        mtimes = {rel: f.get("mtime_ns") for rel, f in (manifest.get("files") or {}).items() if isinstance(f, dict)}
+        members: dict[str, zipfile.ZipInfo] = {}
+        for info in z.infolist():
+            if info.filename == BACKUP_MANIFEST or info.is_dir():
+                continue
+            rel = info.filename.removeprefix(BACKUP_PREFIX)
+            if not info.filename.startswith(BACKUP_PREFIX) or backup_path(rel) is None:
+                raise BackupError(f"unexpected path in backup: {info.filename!r}")
+            if rel in members:
+                raise BackupError(f"path appears twice in backup: {info.filename!r}")
+            members[rel] = info
+
+        incoming = set(members)
+        existing = {str(p.relative_to(DATA)) for p in backup_files()}
+        if replace:
+            counts = {"added": len(incoming), "skipped": 0, "removed": len(existing - incoming)}
+        else:
+            counts = {"added": len(incoming - existing), "skipped": len(incoming & existing), "removed": 0}
+        if dry_run:
+            return counts
+
+        DATA.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(dir=DATA, prefix=".restore-"))
+        try:
+            for rel, info in members.items():  # unpacking checks every file's CRC
+                if not replace and rel in existing:
+                    continue
+                dest = staging.joinpath(*rel.split("/"))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(info) as src, dest.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, BACKUP_CHUNK)
+                dest.chmod(0o644)
+                mtime = mtimes.get(rel)
+                if not isinstance(mtime, int):
+                    mtime = int(datetime(*info.date_time, tzinfo=timezone.utc).timestamp() * 1e9)
+                os.utime(dest, ns=(mtime, mtime))
+            if replace:
+                old = staging / ".old"
+                old.mkdir()
+                moved: list[tuple[Path, Path]] = []  # (from, to), to undo if a move fails
+                try:
+                    for top in SCOPE_DIRS.values():
+                        for src, dest in ((DATA / top, old / top), (staging / top, DATA / top)):
+                            if src.exists():
+                                os.replace(src, dest)
+                                moved.append((src, dest))
+                except BaseException:
+                    for src, dest in reversed(moved):
+                        os.replace(dest, src)
+                    raise
+            else:
+                for rel in sorted(incoming - existing):
+                    src, dest = staging.joinpath(*rel.split("/")), DATA.joinpath(*rel.split("/"))
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    if dest.exists():  # written since we looked
+                        counts["added"] -= 1
+                        counts["skipped"] += 1
+                        continue
+                    os.replace(src, dest)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(JOINED, ignore_errors=True)  # whole cards joined from files that may have changed
+        return counts
+
+
+@app.put("/api/backup")
+def put_backup():
+    """Restore a backup zip (the request body). ?mode=merge (the default) adds what's
+    missing and never overwrites; ?mode=replace makes data/ exactly the backup."""
+    mode = request.args.get("mode", "merge")
+    if mode not in ("merge", "replace"):
+        abort(400, description="mode must be merge or replace")
+    request.max_content_length = MAX_RESTORE_BYTES  # backups are bigger than any one upload (None would mean MAX_UPLOAD_BYTES)
+    EXPORT.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=EXPORT.parent, prefix=".tmp-restore-", suffix=".zip") as tmp:
+        shutil.copyfileobj(request.stream, tmp, BACKUP_CHUNK)
+        tmp.flush()
+        try:
+            counts = restore_backup(Path(tmp.name), replace=mode == "replace")
+        except BackupError as e:
+            abort(400, description=str(e))
+    return {"mode": mode, **counts}
+
+
+@app.cli.command("backup")
+@click.argument("out", type=click.Path(dir_okay=False, allow_dash=True), required=False)
+def backup_command(out):
+    """Write a backup zip to OUT ('-' for stdout; default: a dated file here).
+
+    From Docker: docker exec mtg_audio flask --app app backup - > backup.zip"""
+    out = out or f"{BACKUP_FORMAT}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.zip"
+    files = backup_files()
+    with click.open_file(out, "wb", atomic=out != "-") as f:
+        for chunk in backup_stream(files):
+            f.write(chunk)
+    if out != "-":
+        print(f"backed up {len(files)} files to {out}")
+
+
+@app.cli.command("restore")
+@click.argument("archive", type=click.Path(dir_okay=False, allow_dash=True))
+@click.option("--replace", is_flag=True, help="Make data/ exactly the backup, removing files that aren't in it.")
+@click.option("--dry-run", is_flag=True, help="Check the backup and say what would change.")
+def restore_command(archive, replace, dry_run):
+    """Restore a backup zip ('-' for stdin). By default it merges: files already
+    in data/ are kept, and only missing ones are added.
+
+    From Docker: docker exec -i mtg_audio flask --app app restore - < backup.zip"""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        if archive == "-":
+            path = Path(tmpdir) / "backup.zip"
+            with path.open("wb") as f:
+                shutil.copyfileobj(sys.stdin.buffer, f, BACKUP_CHUNK)
+        else:
+            path = Path(archive)
+        try:
+            counts = restore_backup(path, replace=replace, dry_run=dry_run)
+        except BackupError as e:
+            raise click.ClickException(str(e))
+    verb = "would" if dry_run else "did"
+    print(f"{verb} {'replace' if replace else 'merge'}: {counts['added']} added, "
+          f"{counts['skipped']} already there, {counts['removed']} removed")
+
+
 # --- random flavor text -------------------------------------------------------
 
 FLAVOR_RECENT = 20  # how many just-played takes ?not= can list

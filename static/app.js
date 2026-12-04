@@ -1692,6 +1692,36 @@ $("notes").addEventListener("keydown", (e) => {
 });
 $("refresh").addEventListener("click", () => { guard(loadLibrary)(); guard(loadActivity)(); });
 $("activity-more").addEventListener("click", () => { activityShown += ACTIVITY_PAGE; renderActivity(); });
+
+// Backup: the server hands out a short-lived link, so the browser downloads the zip
+// straight to disk (a plain link can't carry the password).
+$("backup-download").addEventListener("click", guard(async () => {
+  const { url } = await api("/api/backup/link");
+  location.href = url;  // served as an attachment, so the page stays
+  say("Backup download started.");
+}));
+
+$("restore-file").addEventListener("change", guard(async () => {
+  const input = $("restore-file");
+  const file = input.files[0];
+  input.value = "";  // so choosing the same file again fires change
+  if (!file) return;
+  const mode = $("restore-mode").value;
+  const what = mode === "replace"
+    ? `Replace ALL readings, originals and notes with the contents of ${file.name}? Anything not in the backup is deleted.`
+    : `Add the readings, originals and notes from ${file.name} that aren't here yet? Nothing here is overwritten.`;
+  if (!confirm(what)) return;
+  say(`Restoring ${file.name}…`);
+  const r = await api(`/api/backup?mode=${mode}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/zip" },
+    body: file,
+  });
+  say(`Restored (${r.mode}): ${r.added} files added, ${r.skipped} already here, ${r.removed} removed.`);
+  guard(loadLibrary)();
+  guard(loadActivity)();
+  if (current) guard(refreshStatus)();
+}));
 // Keep the list current while the page is open, and its "5 minutes ago"s true.
 setInterval(() => { if (document.visibilityState === "visible") guard(loadActivity)(); }, 60_000);
 

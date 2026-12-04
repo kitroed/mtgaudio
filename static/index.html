@@ -122,6 +122,17 @@
   <footer>
     <p><a href="/download.zip" download>Download every reading</a> as MP3s, with who read each one and its license
       · <a href="/feed.xml">RSS feed</a></p>
+    <div id="backup" class="edit-only row">
+      <strong>Backup</strong>
+      <button id="backup-download" type="button" class="small"
+              title="Everything needed to rebuild the site's data: every take with its original, the chosen takes, and notes">Download backup</button>
+      <label>Restore
+        <select id="restore-mode" title="Merge adds what's missing and never overwrites; Replace makes the data exactly the backup">
+          <option value="merge">merge (add missing)</option>
+          <option value="replace">replace everything</option>
+        </select></label>
+      <input id="restore-file" type="file" accept=".zip,application/zip" aria-label="Backup file to restore">
+    </div>
     <p class="muted">Recordings are licensed by their readers, CC BY-NC 4.0 unless a take says otherwise.
       MTG Card Readings is unofficial Fan Content permitted under the Fan Content Policy. Not approved/endorsed by Wizards.
       Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC.

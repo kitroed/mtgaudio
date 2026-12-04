@@ -69,6 +69,40 @@ change it, edit `.env` on the server and run `docker compose up -d`.
 
 Back up `data/` on the server. Everything else can be redeployed.
 
+### Backup and restore
+
+With editing unlocked, the page's footer has **Download backup** and
+**Restore**. A backup is not the public **Download every reading**: it holds
+everything needed to rebuild `data/`, which is every take with its original
+upload, the chosen takes, and notes. It leaves out `data/cache`, which is
+rebuilt as needed. It keeps each file's exact modification time, so the
+Library and the feed keep their order after a restore.
+
+Restoring checks the whole archive before it changes anything, then either:
+
+- **merges** (the default): adds the files that are missing and never
+  overwrites, so restoring the same backup twice is harmless, or
+- **replaces**: makes the readings, originals and notes exactly the backup's,
+  deleting anything that isn't in it.
+
+The same from the command line, which is handy for copying the live site's
+readings into a development copy:
+
+```sh
+docker exec mtg_audio flask --app app backup - > backup.zip            # on the server
+curl -H "Authorization: Bearer $PASSWORD" -o backup.zip https://<host>/backup.zip   # or over HTTPS
+.venv/bin/flask --app app restore backup.zip --dry-run                  # say what would change
+.venv/bin/flask --app app restore backup.zip                            # merge
+.venv/bin/flask --app app restore backup.zip --replace                  # replace
+docker exec -i mtg_audio flask --app app restore - < backup.zip        # into the container
+```
+
+A restore through the page uploads the whole backup in one request, so your
+reverse proxy has to allow a request body that large (in nginx,
+`client_max_body_size`). The app itself accepts up to
+`MTG_AUDIO_MAX_RESTORE_BYTES` (20 GiB). For very large backups, use the
+command line.
+
 Every take is levelled and trimmed when it's saved (see
 [Levels and silence](#levels-and-silence)). To process takes saved before that
 existed, or while ffmpeg was unavailable, run:
