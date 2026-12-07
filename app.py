@@ -755,6 +755,21 @@ def flavor_page():
     return page("Random flavor text", "Flavor text from Magic cards, read aloud. A random one each time.")
 
 
+@app.get("/flavor/<tid>")
+def flavor_take_page(tid):
+    """The page, opened on one flavor reading, with a link preview for it."""
+    found = TAKE_RE.fullmatch(tid) and find_flavor_take(tid)
+    if not found:
+        return flavor_page()
+    f = flavor_info(*found)
+    c = f["card"] or {}
+    text = " ".join((f.get("text") or "").split())
+    credit = f"Read by {f['reader']}" if f.get("reader") else "Flavor text, read aloud"
+    return page(f"{c.get('name') or 'Flavor text'}: flavor text",
+                " · ".join(filter(None, [text or None, credit, c.get("where")])),
+                c.get("image"))
+
+
 @app.get("/card/<sid>")
 def card_page(sid):
     """The page, opened on one printing, with a link preview for it."""
@@ -2342,6 +2357,29 @@ def random_flavor():
     ref, take = random.choice([x for x in takes if x[1].id not in recent]
                               or [x for x in takes if x[1].id != recent[0]]
                               or takes)
+    return flavor_info(ref, take), {"Cache-Control": "no-store"}
+
+
+def find_flavor_take(tid: str) -> tuple[Ref, Take] | None:
+    """The flavor take with this ID, wherever it is (blank ones too: a link names it)."""
+    for scope in CARD_SCOPES:
+        for folder in slot_folders(scope):
+            if slot_of(folder.name)[1] == "flavor" and any(folder.glob(f"{tid}.*")) and (slot := load_slot(folder)):
+                if take := next((t for t in slot.takes if t.id == tid), None):
+                    return (scope, folder.parent.name, folder.name), take
+    return None
+
+
+@app.get("/api/flavor/<tid>")
+def one_flavor(tid):
+    """One flavor take and its card, as /api/flavor/random gives them: for /flavor/<take>."""
+    if not TAKE_RE.fullmatch(tid) or not (found := find_flavor_take(tid)):
+        abort(404, description="no such flavor reading")
+    return flavor_info(*found)
+
+
+def flavor_info(ref: Ref, take: Take) -> dict:
+    """A flavor take's details, its audio and the card it's from (None if Scryfall can't say)."""
     scope, sid, key = ref
     out = {**take.info(), "audio": url_for("get_take", scope=scope, sid=sid, key=key, take=take.id), "card": None}
     if found := flavor_card(ref, take):
@@ -2358,7 +2396,7 @@ def random_flavor():
             "image": images.get("large") or images.get("normal"),
             "scryfall_uri": card.get("scryfall_uri"),
         }
-    return out, {"Cache-Control": "no-store"}
+    return out
 
 
 @app.cli.command("flavor-printings")

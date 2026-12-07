@@ -126,7 +126,8 @@ button.recording { background: var(--danger); border-color: var(--danger); color
 #flavor-credit { margin: 0 0 12px; }
 #flavor-audio { width: 100%; }
 #flavor .row label { display: flex; gap: 6px; align-items: center; font-size: 14px; }
-.flavor-links { justify-content: space-between; margin-top: 16px; font-size: 14px; }
+.flavor-links { margin-top: 16px; font-size: 14px; }
+#flavor-close { margin-left: auto; }
 #img-link { align-self: start; position: sticky; top: 16px; }
 #img { width: 100%; border-radius: 4.75% / 3.5%; display: block; }
 .detail { min-width: 0; }

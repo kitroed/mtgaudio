@@ -856,7 +856,8 @@ function renderSlot({ scope, id, key, label, sub, text, reading, editable, check
       "aria-label": `${label}: recording`,
       src: takeUrl(scope, id, key, take),
     }) : null,
-    credit ? el("p", { class: "credit muted", title: localTime(take.recorded_at, true) }, credit) : null,
+    credit ? el("p", { class: "credit muted", title: localTime(take.recorded_at, true) }, credit,
+      ...(isFlavorKey(key) ? [" · ", flavorLink(take)] : [])) : null,
     reading ? renderTakes(slot, take) : null,
     el("div", { class: "row edit-only" },
       el("button", {
@@ -1031,6 +1032,7 @@ function renderTakes(slot, playing) {
       t === playing
         ? el("p", { class: "caption muted" }, "Plays above")
         : el("audio", { controls: true, preload: "none", "aria-label": `Take by ${t.reader || "unnamed reader"}`, src: takeUrl(slot.scope, slot.id, slot.key, t) }),
+      isFlavorKey(slot.key) && t !== playing ? el("p", { class: "caption" }, flavorLink(t)) : null,
       renderTakeInfo(takeUrl(slot.scope, slot.id, slot.key, t)),
       el("div", { class: "row edit-only" },
         t.take === reading.chosen
@@ -1040,6 +1042,24 @@ function renderTakes(slot, playing) {
       ),
     ))),
   );
+}
+
+// Flavor slots: shared ("flavor-<hash>") or this printing's own ("<face>-flavor").
+function isFlavorKey(key) {
+  return key.startsWith("flavor-") || key.endsWith("-flavor");
+}
+
+// A take's own flavor page (/flavor/<take>), to share; opens in the page, a modified click in a tab.
+function flavorLink(take) {
+  return el("a", {
+    href: `/flavor/${take.take}`,
+    title: "This reading on its own page, with its card: a link to share",
+    onclick: (e) => {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      guard(() => openFlavor(take.take))();
+    },
+  }, "🔗 Flavor page");
 }
 
 // --- recording and uploading -------------------------------------------------------------
@@ -1488,19 +1508,22 @@ async function loadReaders() {
 
 // The flavor shuffle (/flavor): a random flavor text reading with its card. "Keep
 // playing" moves on to another when one ends. Recently played takes are sent back
-// so the server picks something else (see random_flavor in app.py).
+// so the server picks something else (see random_flavor in app.py). Each reading has
+// its own address, /flavor/<take>, kept in the address bar while it's showing.
 let flavorRecent = [];  // take IDs, newest first
 let flavorReader = localStorage.getItem("flavorReader") ?? "";
 let flavorAuto = localStorage.getItem("flavorAuto") === "1";
 let flavorTimer = 0;
 const FLAVOR_PAUSE = 1500;  // ms between readings while keeping playing
 
-async function openFlavor() {
+// Opens the shuffle on a random reading, or on this take (a /flavor/<take> link).
+async function openFlavor(take = null) {
   if (!closeCard()) return;
   $("flavor").hidden = false;
-  history.replaceState(null, "", "/flavor");
+  history.replaceState(null, "", take ? `/flavor/${take}` : "/flavor");
   window.scrollTo({ top: 0, behavior: "smooth" });
-  await nextFlavor();
+  if (take) showFlavor(await api(`/api/flavor/${take}`), false);
+  else await nextFlavor();
 }
 
 function closeFlavor() {
@@ -1515,8 +1538,13 @@ async function nextFlavor() {
   const q = new URLSearchParams();
   if (flavorReader) q.set("reader", flavorReader);
   if (flavorRecent.length) q.set("not", flavorRecent.join(","));
-  const f = await api(`/api/flavor/random?${q}`);
+  showFlavor(await api(`/api/flavor/random?${q}`), true);
+}
+
+function showFlavor(f, random) {
   if ($("flavor").hidden) return;  // closed while loading
+  history.replaceState(null, "", `/flavor/${f.take}`);
+  $("flavor-kicker").textContent = random ? "Random flavor text" : "Flavor text";
   flavorRecent = [f.take, ...flavorRecent.filter((t) => t !== f.take)].slice(0, 20);
   const c = f.card;
   $("flavor-img").hidden = !c?.image;
@@ -1536,7 +1564,7 @@ async function nextFlavor() {
   audio.play().then(() => say(""), () => say("Press play to listen."));
 }
 
-$("flavor-open").addEventListener("click", guard(openFlavor));
+$("flavor-open").addEventListener("click", guard(() => openFlavor()));
 $("flavor-next").addEventListener("click", guard(nextFlavor));
 $("flavor-close").addEventListener("click", goHome);
 $("flavor-auto").checked = flavorAuto;
@@ -1553,6 +1581,7 @@ $("flavor-reader").addEventListener("change", (e) => {
 $("flavor-audio").addEventListener("ended", () => {
   if (flavorAuto && !$("flavor").hidden) flavorTimer = setTimeout(guard(nextFlavor), FLAVOR_PAUSE);
 });
+$("flavor-copy").addEventListener("click", guard(() => copyLink($("flavor-copy"), location.href)));
 // Opens the card in the page, like the Library does; a modified click opens a tab.
 $("flavor-card").addEventListener("click", (e) => {
   const id = e.currentTarget.dataset.id;
@@ -1650,19 +1679,21 @@ $("random").addEventListener("click", guard(async () => {
 // card's name and readers. Falls back to showing it when the clipboard isn't
 // available (e.g. a plain-HTTP local server).
 $("copy-link").addEventListener("click", guard(async () => {
-  if (!current) return;
-  const url = `${location.origin}/card/${current.id}`;
+  if (current) await copyLink($("copy-link"), `${location.origin}/card/${current.id}`);
+}));
+
+async function copyLink(button, url) {
   try {
     await navigator.clipboard.writeText(url);
   } catch {
     prompt("Copy this link:", url);
     return;
   }
-  const button = $("copy-link");
+  const label = (button.dataset.label ??= button.textContent);  // a second click mustn't keep "✓ Copied"
   button.textContent = "✓ Copied";
   say(`Link copied: ${url}`);
-  setTimeout(() => { button.textContent = "📋 Copy link"; }, 1500);
-}));
+  setTimeout(() => { button.textContent = label; }, 1500);
+}
 
 $("next").addEventListener("click", guard(async () => {
   if (!current) return;
@@ -1781,4 +1812,5 @@ guard(loadReaders)();
 // /card/<id>, or an older #<id> link.
 const initial = (location.pathname.match(/^\/card\/([^/]+)$/)?.[1] ?? location.hash.slice(1)).match(UUID_EXACT);
 if (initial) guard(async () => show(await resolve({ id: initial[0].toLowerCase() })))();
-else if (location.pathname === "/flavor") guard(openFlavor)();
+else if (location.pathname === "/flavor") guard(() => openFlavor())();
+else if (location.pathname.startsWith("/flavor/")) guard(() => openFlavor(location.pathname.slice(8)))();
